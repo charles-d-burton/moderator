@@ -1,0 +1,13 @@
+# Build artifacts
+bin/
+*.exe
+*.test
+*.out
+
+# Local runtime state & secrets
+data/
+config.yaml
+*.db
+*.db-wal
+*.db-shm
+*.key

@@ -1,0 +1,465 @@
+package ebpfctrl
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"sync/atomic"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
+	"github.com/cilium/ebpf/rlimit"
+
+	"github.com/charles-d-burton/moderator/internal/config"
+)
+
+//go:embed moderator_bpfel.o
+var bpfELF []byte
+
+const (
+	statXDPTotal     uint32 = 0
+	statXDPDropped   uint32 = 1
+	statTCTotal      uint32 = 2
+	statTCDropped    uint32 = 3
+	statTCBypassed   uint32 = 4
+	statTCRedirected uint32 = 5
+)
+
+// Atomic state bitmask manipulated with Go 1.23+ atomic.Uint32.Or / .And.
+const (
+	flagActive uint32 = 1 << iota
+	flagXDPAttached
+	flagTCAttached
+)
+
+type bpfConfig struct {
+	ProxyMark      uint32
+	HTTPPort       uint16
+	HTTPSPort      uint16
+	EnableRedirect uint32
+	EmitEvents     uint32
+}
+
+type FlowEvent struct {
+	SrcIP   net.IP `json:"src_ip"`
+	DstIP   net.IP `json:"dst_ip"`
+	SrcPort uint16 `json:"src_port"`
+	DstPort uint16 `json:"dst_port"`
+	Proto   uint8  `json:"proto"`
+	Action  string `json:"action"`
+}
+
+type Stats struct {
+	Active       bool   `json:"active"`
+	Interface    string `json:"interface"`
+	XDPAttached  bool   `json:"xdp_attached"`
+	TCAttached   bool   `json:"tc_attached"`
+	XDPTotal     uint64 `json:"xdp_total"`
+	XDPDropped   uint64 `json:"xdp_dropped"`
+	TCTotal      uint64 `json:"tc_total"`
+	TCDropped    uint64 `json:"tc_dropped"`
+	TCBypassed   uint64 `json:"tc_bypassed"`
+	TCRedirected uint64 `json:"tc_redirected"`
+	Error        string `json:"error,omitempty"`
+}
+
+// bpfMapRefs is published atomically via atomic.Pointer so hot-path IP map
+// updates and per-CPU stat reads happen lock-free with zero channel hops.
+type bpfMapRefs struct {
+	blockedMap *ebpf.Map
+	bypassMap  *ebpf.Map
+	statsMap   *ebpf.Map
+}
+
+type lifecycleState struct {
+	coll    *ebpf.Collection
+	xdpLink link.Link
+	tcLink  link.Link
+	rb      *ringbuf.Reader
+}
+
+type ctrlCmdKind uint8
+
+const (
+	cmdStart ctrlCmdKind = iota
+	cmdClose
+)
+
+type ctrlCmd struct {
+	kind    ctrlCmdKind
+	ctx     context.Context
+	errResp chan error
+}
+
+// Controller manages the lifecycle and maps of the Moderator XDP/TC eBPF programs
+// using a channel actor for attach/close lifecycle and lock-free atomics
+// (atomic.Pointer + atomic.Uint32.Or/And) for hot-path map/stats access.
+type Controller struct {
+	cfg       config.EBPFConfig
+	logger    *slog.Logger
+	cmdCh     chan ctrlCmd
+	flags     atomic.Uint32
+	maps      atomic.Pointer[bpfMapRefs]
+	attachErr atomic.Pointer[string]
+	onEvent   atomic.Pointer[func(FlowEvent)]
+}
+
+func New(cfg config.EBPFConfig, logger *slog.Logger) *Controller {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	c := &Controller{
+		cfg:    cfg,
+		logger: logger,
+		cmdCh:  make(chan ctrlCmd, 8),
+	}
+	go c.runLifecycleActor()
+	return c
+}
+
+// LoadSpec parses and validates the embedded eBPF ELF without requiring root privileges.
+func LoadSpec() (*ebpf.CollectionSpec, error) {
+	return ebpf.LoadCollectionSpecFromReader(bytes.NewReader(bpfELF))
+}
+
+func (c *Controller) SetEventHandler(fn func(FlowEvent)) {
+	if fn == nil {
+		c.onEvent.Store(nil)
+		return
+	}
+	c.onEvent.Store(&fn)
+}
+
+func (c *Controller) runLifecycleActor() {
+	var st lifecycleState
+	for cmd := range c.cmdCh {
+		switch cmd.kind {
+		case cmdStart:
+			cmd.errResp <- c.handleStart(cmd.ctx, &st)
+		case cmdClose:
+			cmd.errResp <- c.handleClose(&st)
+		}
+	}
+}
+
+func (c *Controller) Start(ctx context.Context) error {
+	ch := make(chan error, 1)
+	c.cmdCh <- ctrlCmd{kind: cmdStart, ctx: ctx, errResp: ch}
+	return <-ch
+}
+
+func (c *Controller) Close() error {
+	ch := make(chan error, 1)
+	c.cmdCh <- ctrlCmd{kind: cmdClose, errResp: ch}
+	return <-ch
+}
+
+func (c *Controller) handleStart(ctx context.Context, st *lifecycleState) error {
+	if !c.cfg.Enabled {
+		c.logger.Info("eBPF fast-path disabled by configuration (running in userspace proxy mode)")
+		return nil
+	}
+
+	if err := c.startKernel(ctx, st); err != nil {
+		msg := err.Error()
+		c.attachErr.Store(&msg)
+		if c.cfg.RequireAttach {
+			return err
+		}
+		c.logger.Warn("eBPF fast-path unavailable; continuing in userspace proxy mode", "err", err)
+		return nil
+	}
+	return nil
+}
+
+func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error {
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return fmt.Errorf("remove memlock rlimit: %w", err)
+	}
+
+	iface, err := net.InterfaceByName(c.cfg.Interface)
+	if err != nil {
+		return fmt.Errorf("lookup interface %q: %w", c.cfg.Interface, err)
+	}
+
+	spec, err := LoadSpec()
+	if err != nil {
+		return fmt.Errorf("load eBPF ELF spec: %w", err)
+	}
+
+	coll, err := ebpf.NewCollection(spec)
+	if err != nil {
+		return fmt.Errorf("create eBPF collection (requires CAP_BPF/CAP_NET_ADMIN): %w", err)
+	}
+
+	st.coll = coll
+	configMap := coll.Maps["config_map"]
+	eventsMap := coll.Maps["events"]
+
+	mark := c.cfg.ProxyMark
+	if mark == 0 {
+		mark = 1
+	}
+	bcfg := bpfConfig{
+		ProxyMark:      mark,
+		HTTPPort:       80,
+		HTTPSPort:      443,
+		EnableRedirect: 1,
+		EmitEvents:     1,
+	}
+	zero := uint32(0)
+	if err := configMap.Put(&zero, &bcfg); err != nil {
+		_ = c.handleClose(st)
+		return fmt.Errorf("populate config_map: %w", err)
+	}
+
+	if c.cfg.AttachXDP {
+		xdpProg := coll.Programs["xdp_moderator_filter"]
+		l, err := link.AttachXDP(link.XDPOptions{
+			Program:   xdpProg,
+			Interface: iface.Index,
+			Flags:     link.XDPGenericMode,
+		})
+		if err != nil {
+			_ = c.handleClose(st)
+			return fmt.Errorf("attach XDP to %s: %w", c.cfg.Interface, err)
+		}
+		st.xdpLink = l
+		c.flags.Or(flagXDPAttached)
+	}
+
+	if c.cfg.AttachTC {
+		tcProg := coll.Programs["tc_moderator_redirect"]
+		l, err := link.AttachTCX(link.TCXOptions{
+			Program:   tcProg,
+			Interface: iface.Index,
+			Attach:    ebpf.AttachTCXIngress,
+		})
+		if err != nil {
+			_ = c.handleClose(st)
+			return fmt.Errorf("attach TCX ingress to %s: %w", c.cfg.Interface, err)
+		}
+		st.tcLink = l
+		c.flags.Or(flagTCAttached)
+	}
+
+	if eventsMap != nil {
+		rb, err := ringbuf.NewReader(eventsMap)
+		if err == nil {
+			st.rb = rb
+			go c.consumeEvents(ctx, rb)
+		}
+	}
+
+	c.maps.Store(&bpfMapRefs{
+		blockedMap: coll.Maps["blocked_ips"],
+		bypassMap:  coll.Maps["bypass_ips"],
+		statsMap:   coll.Maps["stats_map"],
+	})
+	c.flags.Or(flagActive)
+
+	f := c.flags.Load()
+	c.logger.Info("eBPF fast-path attached",
+		"interface", c.cfg.Interface,
+		"xdp", f&flagXDPAttached != 0,
+		"tc", f&flagTCAttached != 0,
+		"proxy_mark", mark,
+	)
+	return nil
+}
+
+func (c *Controller) consumeEvents(ctx context.Context, rb *ringbuf.Reader) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		rec, err := rb.Read()
+		if err != nil {
+			if errors.Is(err, ringbuf.ErrClosed) {
+				return
+			}
+			continue
+		}
+		if len(rec.RawSample) < 16 {
+			continue
+		}
+		raw := rec.RawSample
+		ev := FlowEvent{
+			SrcIP:   net.IPv4(raw[0], raw[1], raw[2], raw[3]),
+			DstIP:   net.IPv4(raw[4], raw[5], raw[6], raw[7]),
+			SrcPort: binary.LittleEndian.Uint16(raw[8:10]),
+			DstPort: binary.LittleEndian.Uint16(raw[10:12]),
+			Proto:   raw[12],
+			Action:  actionName(raw[13]),
+		}
+		if fnPtr := c.onEvent.Load(); fnPtr != nil && *fnPtr != nil {
+			(*fnPtr)(ev)
+		}
+	}
+}
+
+func actionName(code uint8) string {
+	switch code {
+	case 1:
+		return "xdp_drop"
+	case 2:
+		return "tc_drop"
+	case 3:
+		return "tc_bypass"
+	case 4:
+		return "tc_redirect"
+	default:
+		return "unknown"
+	}
+}
+
+// AddBlockedIP inserts an IPv4 address into the kernel blocked_ips map lock-free.
+func (c *Controller) AddBlockedIP(ip net.IP, ttl time.Duration) error {
+	if c.flags.Load()&flagActive == 0 {
+		return nil
+	}
+	refs := c.maps.Load()
+	if refs == nil || refs.blockedMap == nil {
+		return nil
+	}
+	return putIPMap(refs.blockedMap, ip, ttl)
+}
+
+func (c *Controller) RemoveBlockedIP(ip net.IP) error {
+	if c.flags.Load()&flagActive == 0 {
+		return nil
+	}
+	refs := c.maps.Load()
+	if refs == nil || refs.blockedMap == nil {
+		return nil
+	}
+	return delIPMap(refs.blockedMap, ip)
+}
+
+// AddBypassIP inserts an IPv4 address into the kernel bypass_ips map lock-free.
+func (c *Controller) AddBypassIP(ip net.IP, ttl time.Duration) error {
+	if c.flags.Load()&flagActive == 0 {
+		return nil
+	}
+	refs := c.maps.Load()
+	if refs == nil || refs.bypassMap == nil {
+		return nil
+	}
+	return putIPMap(refs.bypassMap, ip, ttl)
+}
+
+func (c *Controller) RemoveBypassIP(ip net.IP) error {
+	if c.flags.Load()&flagActive == 0 {
+		return nil
+	}
+	refs := c.maps.Load()
+	if refs == nil || refs.bypassMap == nil {
+		return nil
+	}
+	return delIPMap(refs.bypassMap, ip)
+}
+
+// Stats reads eBPF state and per-CPU packet counters lock-free.
+func (c *Controller) Stats() Stats {
+	f := c.flags.Load()
+	out := Stats{
+		Active:      f&flagActive != 0,
+		Interface:   c.cfg.Interface,
+		XDPAttached: f&flagXDPAttached != 0,
+		TCAttached:  f&flagTCAttached != 0,
+	}
+	if errPtr := c.attachErr.Load(); errPtr != nil {
+		out.Error = *errPtr
+	}
+	refs := c.maps.Load()
+	if !out.Active || refs == nil || refs.statsMap == nil {
+		return out
+	}
+	out.XDPTotal = readPerCPUSum(refs.statsMap, statXDPTotal)
+	out.XDPDropped = readPerCPUSum(refs.statsMap, statXDPDropped)
+	out.TCTotal = readPerCPUSum(refs.statsMap, statTCTotal)
+	out.TCDropped = readPerCPUSum(refs.statsMap, statTCDropped)
+	out.TCBypassed = readPerCPUSum(refs.statsMap, statTCBypassed)
+	out.TCRedirected = readPerCPUSum(refs.statsMap, statTCRedirected)
+	return out
+}
+
+func (c *Controller) handleClose(st *lifecycleState) error {
+	c.flags.And(^(flagActive | flagXDPAttached | flagTCAttached))
+	c.maps.Store(nil)
+	var errs []error
+	if st.rb != nil {
+		errs = append(errs, st.rb.Close())
+		st.rb = nil
+	}
+	if st.xdpLink != nil {
+		errs = append(errs, st.xdpLink.Close())
+		st.xdpLink = nil
+	}
+	if st.tcLink != nil {
+		errs = append(errs, st.tcLink.Close())
+		st.tcLink = nil
+	}
+	if st.coll != nil {
+		st.coll.Close()
+		st.coll = nil
+	}
+	return errors.Join(errs...)
+}
+
+func putIPMap(m *ebpf.Map, ip net.IP, ttl time.Duration) error {
+	key, ok := ipv4ToKey(ip)
+	if !ok {
+		return nil
+	}
+	expiry := expiryKtime(ttl)
+	return m.Put(&key, &expiry)
+}
+
+func delIPMap(m *ebpf.Map, ip net.IP) error {
+	key, ok := ipv4ToKey(ip)
+	if !ok {
+		return nil
+	}
+	err := m.Delete(&key)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil
+	}
+	return err
+}
+
+func readPerCPUSum(m *ebpf.Map, key uint32) uint64 {
+	var perCPU []uint64
+	if err := m.Lookup(&key, &perCPU); err != nil {
+		return 0
+	}
+	var sum uint64
+	for _, v := range perCPU {
+		sum += v
+	}
+	return sum
+}
+
+func ipv4ToKey(ip net.IP) (uint32, bool) {
+	v4 := ip.To4()
+	if v4 == nil {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(v4), true
+}
+
+func expiryKtime(ttl time.Duration) uint64 {
+	if ttl <= 0 {
+		return 0
+	}
+	return monotonicNowNs() + uint64(ttl.Nanoseconds())
+}

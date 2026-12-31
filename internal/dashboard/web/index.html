@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moderator — School Network AI Filter</title>
+<link rel="icon" type="image/png" href="/logo.png">
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --panel-2: #0f172a;
+    --border: #1e293b;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --cyan: #06b6d4;
+    --emerald: #10b981;
+    --red: #ef4444;
+    --amber: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0.9rem 1.5rem; background: var(--panel); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .brand { display: flex; align-items: center; gap: 0.8rem; }
+  .brand img { width: 40px; height: 40px; border-radius: 10px; }
+  .brand h1 { margin: 0; font-size: 1.2rem; letter-spacing: 0.01em; }
+  .brand span { font-size: 0.78rem; color: var(--muted); display: block; }
+  nav { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+  nav button {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    padding: 0.45rem 0.9rem; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.88rem;
+  }
+  nav button.active {
+    background: rgba(6,182,212,0.14); color: #67e8f9; border-color: rgba(6,182,212,0.35);
+  }
+  main { max-width: 1220px; margin: 1.5rem auto; padding: 0 1.25rem 3rem; }
+  .tab { display: none; }
+  .tab.active { display: block; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+  .stat {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 1.1rem;
+  }
+  .stat label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .stat .val { font-size: 1.75rem; font-weight: 800; margin-top: 0.35rem; }
+  .stat .sub { font-size: 0.8rem; color: var(--muted); margin-top: 0.25rem; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 1.25rem; margin-bottom: 1.25rem;
+  }
+  .card h2 { margin: 0 0 0.85rem; font-size: 1.05rem; color: #f8fafc; }
+  .row { display: flex; gap: 0.65rem; flex-wrap: wrap; align-items: center; }
+  input, select, textarea {
+    background: var(--panel-2); color: var(--text); border: 1px solid #334155;
+    border-radius: 8px; padding: 0.55rem 0.75rem; font-size: 0.9rem; font-family: inherit;
+  }
+  input[type=text], input[type=url], input[type=password] { min-width: 220px; }
+  textarea { width: 100%; min-height: 85px; }
+  .btn {
+    background: linear-gradient(135deg, var(--cyan), var(--emerald)); color: #042f2e;
+    border: none; border-radius: 8px; padding: 0.55rem 1rem; font-weight: 700; cursor: pointer;
+    text-decoration: none; display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.88rem;
+  }
+  .btn.sec { background: #1e293b; color: var(--text); border: 1px solid #334155; }
+  .btn.danger { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
+  .btn.sm { padding: 0.3rem 0.65rem; font-size: 0.78rem; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+  th, td { text-align: left; padding: 0.65rem 0.6rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  .pill {
+    display: inline-block; padding: 0.16rem 0.55rem; border-radius: 999px; font-size: 0.74rem; font-weight: 700;
+  }
+  .pill.allow { background: rgba(16,185,129,0.18); color: #6ee7b7; }
+  .pill.block { background: rgba(239,68,68,0.18); color: #fca5a5; }
+  .pill.pending { background: rgba(245,158,11,0.18); color: #fcd34d; }
+  .pill.info { background: rgba(6,182,212,0.18); color: #67e8f9; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; word-break: break-all; }
+  pre {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 0.9rem; overflow-x: auto; font-size: 0.82rem; color: #cbd5e1;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img src="/logo.png" alt="Moderator Logo">
+    <div>
+      <h1>Moderator</h1>
+      <span>Go + eBPF + AI School Content Filter</span>
+    </div>
+  </div>
+  <nav id="nav">
+    <button class="active" data-tab="overview">Overview</button>
+    <button data-tab="reviews">Review Queue <span id="revBadge"></span></button>
+    <button data-tab="audit">Audit Log</button>
+    <button data-tab="lists">Lists</button>
+    <button data-tab="feeds">Hagezi Feeds</button>
+    <button data-tab="settings">AI &amp; CA Setup</button>
+  </nav>
+</header>
+
+<main>
+  <!-- OVERVIEW -->
+  <section id="tab-overview" class="tab active">
+    <div class="grid" id="statGrid"></div>
+
+    <div class="card">
+      <h2>Live URL Policy Simulator</h2>
+      <p style="color:var(--muted);margin-top:0">Test how Moderator evaluates any URL right now (1. Blacklist &rarr; 2. Whitelist &rarr; 3. Cache &rarr; 4. AI Page Inspection).</p>
+      <div class="row">
+        <input id="simUrl" type="url" placeholder="https://arxiv.org/abs/1706.03762" style="flex:1">
+        <button class="btn" onclick="runSim()">Inspect URL</button>
+      </div>
+      <div id="simOut" style="margin-top:1rem"></div>
+    </div>
+
+    <div class="card">
+      <h2>eBPF Kernel Fast-Path Status</h2>
+      <div id="ebpfBox" class="mono" style="color:var(--muted)">Loading...</div>
+    </div>
+  </section>
+
+  <!-- REVIEWS -->
+  <section id="tab-reviews" class="tab">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:0.8rem">
+        <h2 style="margin:0">Student Review Requests</h2>
+        <button class="btn sec sm" onclick="loadReviews()">Refresh</button>
+      </div>
+      <table>
+        <thead><tr><th>Time</th><th>URL</th><th>Student Note</th><th>Status</th><th>Teacher Action</th></tr></thead>
+        <tbody id="reviewsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- AUDIT -->
+  <section id="tab-audit" class="tab">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:0.9rem">
+        <h2 style="margin:0">Inspection Audit Log</h2>
+        <div class="row">
+          <select id="auditAction" onchange="loadAudit()">
+            <option value="">All Actions</option>
+            <option value="block">Blocked</option>
+            <option value="allow">Allowed</option>
+          </select>
+          <select id="auditSource" onchange="loadAudit()">
+            <option value="">All Sources</option>
+            <option value="ai">AI Agent</option>
+            <option value="blacklist">Blacklist</option>
+            <option value="dns_blacklist">DNS Blacklist</option>
+            <option value="whitelist">Whitelist</option>
+            <option value="teacher_override">Teacher Override</option>
+          </select>
+          <input id="auditQuery" type="text" placeholder="Search domain or reason..." oninput="loadAudit()">
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Time</th><th>Decision</th><th>Source</th><th>URL</th><th>Reason</th><th>Override</th></tr></thead>
+        <tbody id="auditBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- LISTS -->
+  <section id="tab-lists" class="tab">
+    <div class="card">
+      <h2>Add Custom Whitelist / Blacklist / TLS-Bypass Rule</h2>
+      <div class="row">
+        <select id="ruleType">
+          <option value="whitelist">Whitelist (Allow)</option>
+          <option value="blacklist">Blacklist (Block)</option>
+          <option value="bypass">TLS Bypass (Skip MITM)</option>
+        </select>
+        <input id="rulePattern" type="text" placeholder="khanacademy.org or example.com/science/" style="flex:1">
+        <input id="ruleNotes" type="text" placeholder="Notes (e.g. AP Biology unit)">
+        <button class="btn" onclick="addRule()">Add Rule</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Configured Rules</h2>
+      <table>
+        <thead><tr><th>List</th><th>Pattern</th><th>Match</th><th>Notes</th><th>Action</th></tr></thead>
+        <tbody id="rulesBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- FEEDS -->
+  <section id="tab-feeds" class="tab">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:0.8rem">
+        <h2 style="margin:0">Hagezi &amp; External DNS Blocklist Feeds</h2>
+        <button class="btn" onclick="syncFeeds()">Sync Feeds Now</button>
+      </div>
+      <p id="feedSummary" style="color:var(--muted)"></p>
+      <table>
+        <thead><tr><th>Feed</th><th>Format</th><th>Enabled</th><th>Domains</th><th>Last Sync</th><th>Status</th></tr></thead>
+        <tbody id="feedsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SETTINGS & CA -->
+  <section id="tab-settings" class="tab">
+    <div class="card">
+      <h2>Configurable AI Inspection Agent</h2>
+      <div class="row" style="margin-bottom:0.75rem">
+        <label>Provider
+          <select id="aiProvider">
+            <option value="heuristic">Heuristic (Offline)</option>
+            <option value="ollama">Ollama (Local On-Prem)</option>
+            <option value="openai">OpenAI / Compatible (vLLM/Groq)</option>
+            <option value="anthropic">Anthropic Claude</option>
+            <option value="gemini">Google Gemini</option>
+          </select>
+        </label>
+        <label>Model <input id="aiModel" type="text" placeholder="llama3.2 / gpt-4o-mini"></label>
+        <label>Endpoint <input id="aiEndpoint" type="text" placeholder="http://127.0.0.1:11434"></label>
+        <label>Grade Level <input id="aiGrade" type="text" placeholder="K-12"></label>
+        <label>API Key (leave blank to keep) <input id="aiKey" type="password" placeholder="sk-..."></label>
+      </div>
+      <label style="display:block;margin-bottom:0.4rem;color:var(--muted)">Additional School District Policy Instructions</label>
+      <textarea id="aiPrompt" placeholder="Example: Allow Scratch and Replit for computer science classes; block social forums unless directly educational."></textarea>
+      <div class="row" style="margin-top:0.8rem">
+        <button class="btn" onclick="saveAI()">Save AI Settings</button>
+        <span id="aiStatus" style="color:var(--emerald)"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>School Root CA Certificate (TLS Inspection)</h2>
+      <p style="color:var(--muted)">Install this Root CA on student Windows, macOS, and Linux devices (via GPO, MDM, or script) so browsers trust page-level HTTPS inspection.</p>
+      <a class="btn" href="/ca.crt" download="moderator-ca.crt">Download moderator-ca.crt</a>
+      <pre># Windows (Admin PowerShell / GPO)
+certutil -addstore -f "Root" moderator-ca.crt
+
+# macOS (MDM / Terminal)
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain moderator-ca.crt
+
+# Linux (Ubuntu / Debian)
+sudo cp moderator-ca.crt /usr/local/share/ca-certificates/moderator-ca.crt && sudo update-ca-certificates</pre>
+    </div>
+  </section>
+</main>
+
+<script>
+document.querySelectorAll("#nav button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#nav button").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+    refreshTab(btn.dataset.tab);
+  });
+});
+
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+async function loadOverview() {
+  const d = await api("/api/overview");
+  const st = d.stats;
+  document.getElementById("revBadge").innerHTML = st.pending_reviews > 0 ? `<span class="pill pending">${st.pending_reviews}</span>` : "";
+  const cards = [
+    ["Total Inspected", st.total_requests, `${d.active_connections} active tunnels`],
+    ["Blocked (Blacklist)", st.blocked_blacklist, `${d.feed_domains.toLocaleString()} Hagezi domains`],
+    ["Allowed (Whitelist)", st.allowed_whitelist, `${st.whitelist_rules} school rules`],
+    ["AI Allowed", st.ai_allowed, `Provider: ${d.ai_inspector}`],
+    ["AI Blocked", st.ai_blocked, `Grade: ${d.ai_grade_level}`],
+    ["Cache Hits", st.cache_hits, `${st.cached_verdicts} active verdicts (L1: ${d.live_counters.l1_cache_hit})`]
+  ];
+  document.getElementById("statGrid").innerHTML = cards.map(([l,v,s]) =>
+    `<div class="stat"><label>${esc(l)}</label><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`
+  ).join("");
+  const e = d.ebpf;
+  document.getElementById("ebpfBox").innerHTML = e.active
+    ? `<span class="pill allow">ACTIVE</span> iface=${esc(e.interface)} xdp=${e.xdp_attached} tc=${e.tc_attached} | XDP pkts=${e.xdp_total} dropped=${e.xdp_dropped} | TC pkts=${e.tc_total} bypassed=${e.tc_bypassed} redirected=${e.tc_redirected}`
+    : `<span class="pill info">USERSPACE MODE</span> eBPF fast-path not attached (${esc(e.error || "disabled in config")}). Run on a Linux gateway with CAP_BPF + CAP_NET_ADMIN to enable XDP/TC acceleration.`;
+}
+
+async function runSim() {
+  const out = document.getElementById("simOut");
+  out.innerHTML = "Inspecting...";
+  try {
+    const d = await api("/api/simulate", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({url: document.getElementById("simUrl").value})
+    });
+    const r = d.result;
+    out.innerHTML = `<span class="pill ${r.action === 'allow' ? 'allow' : 'block'}">${esc(r.action.toUpperCase())}</span>
+      <span class="pill info">${esc(r.source)} / ${esc(r.category)}</span>
+      <span style="color:var(--muted);margin-left:0.5rem">Confidence: ${(r.confidence*100).toFixed(0)}% • Scope: ${esc(r.scope)}</span>
+      <p style="margin:0.5rem 0 0">${esc(r.reason)}</p>`;
+  } catch (err) {
+    out.innerHTML = `<span class="pill block">ERROR</span> ${esc(err.message)}`;
+  }
+}
+
+async function loadReviews() {
+  const rows = await api("/api/reviews");
+  document.getElementById("reviewsBody").innerHTML = rows.length ? rows.map(r => `
+    <tr>
+      <td>${new Date(r.created_at).toLocaleString()}</td>
+      <td class="mono">${esc(r.url)}</td>
+      <td>${esc(r.student_note || "(no note)")}<div style="color:var(--muted);font-size:0.78rem">${esc(r.original_reason)}</div></td>
+      <td><span class="pill ${r.status === 'pending' ? 'pending' : (r.status === 'rejected' ? 'block' : 'allow')}">${esc(r.status)}</span></td>
+      <td>${r.status === 'pending' ? `
+        <button class="btn sm" onclick="resolveReview(${r.id},'approved_url')">Allow Page</button>
+        <button class="btn sec sm" onclick="resolveReview(${r.id},'approved_domain')">Whitelist Domain</button>
+        <button class="btn danger sm" onclick="resolveReview(${r.id},'rejected')">Reject</button>
+      ` : esc(r.reviewed_by)}</td>
+    </tr>`).join("") : `<tr><td colspan="5" style="color:var(--muted)">No review requests yet.</td></tr>`;
+}
+
+async function resolveReview(id, decision) {
+  await api(`/api/reviews/${id}/resolve`, {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({decision})
+  });
+  loadReviews(); loadOverview();
+}
+
+async function loadAudit() {
+  const a = document.getElementById("auditAction").value;
+  const s = document.getElementById("auditSource").value;
+  const q = document.getElementById("auditQuery").value;
+  const rows = await api(`/api/audit?action=${encodeURIComponent(a)}&source=${encodeURIComponent(s)}&q=${encodeURIComponent(q)}&limit=100`);
+  document.getElementById("auditBody").innerHTML = rows.length ? rows.map(e => `
+    <tr>
+      <td>${new Date(e.timestamp).toLocaleTimeString()}</td>
+      <td><span class="pill ${e.action === 'allow' ? 'allow' : 'block'}">${esc(e.action)}</span></td>
+      <td><span class="pill info">${esc(e.source)}</span></td>
+      <td class="mono">${esc(e.url)}</td>
+      <td>${esc(e.reason)} <span style="color:var(--muted)">(${e.latency_ms}ms)</span></td>
+      <td>
+        <button class="btn sm" onclick="overrideVerdict('${esc(e.url)}','${esc(e.domain)}','allow')">Allow Page</button>
+        <button class="btn danger sm" onclick="overrideVerdict('${esc(e.url)}','${esc(e.domain)}','block')">Block</button>
+      </td>
+    </tr>`).join("") : `<tr><td colspan="6" style="color:var(--muted)">No audit entries match.</td></tr>`;
+}
+
+async function overrideVerdict(url, domain, action) {
+  await api("/api/verdicts/override", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({url, domain, action, scope: "page", reason: "Teacher dashboard override"})
+  });
+  loadAudit(); loadOverview();
+}
+
+async function loadRules() {
+  const rows = await api("/api/rules");
+  document.getElementById("rulesBody").innerHTML = rows.map(r => `
+    <tr>
+      <td><span class="pill ${r.list_type === 'whitelist' ? 'allow' : (r.list_type === 'blacklist' ? 'block' : 'info')}">${esc(r.list_type)}</span></td>
+      <td class="mono">${esc(r.pattern)}</td>
+      <td>${esc(r.match_type)}</td>
+      <td>${esc(r.notes)}</td>
+      <td><button class="btn danger sm" onclick="deleteRule(${r.id})">Delete</button></td>
+    </tr>`).join("");
+}
+
+async function addRule() {
+  await api("/api/rules", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      list_type: document.getElementById("ruleType").value,
+      pattern: document.getElementById("rulePattern").value,
+      notes: document.getElementById("ruleNotes").value
+    })
+  });
+  document.getElementById("rulePattern").value = "";
+  document.getElementById("ruleNotes").value = "";
+  loadRules(); loadOverview();
+}
+
+async function deleteRule(id) {
+  await api(`/api/rules/${id}`, {method: "DELETE"});
+  loadRules(); loadOverview();
+}
+
+async function loadFeeds() {
+  const d = await api("/api/feeds");
+  document.getElementById("feedSummary").textContent = `Active compiled Hagezi / feed domains in memory trie: ${d.total_domains.toLocaleString()}`;
+  document.getElementById("feedsBody").innerHTML = d.feeds.length ? d.feeds.map(f => `
+    <tr>
+      <td><strong>${esc(f.name)}</strong><div class="mono" style="color:var(--muted)">${esc(f.url)}</div></td>
+      <td>${esc(f.format)}</td>
+      <td>${f.enabled ? "Yes" : "No"}</td>
+      <td>${f.entry_count.toLocaleString()}</td>
+      <td>${f.last_sync ? new Date(f.last_sync).toLocaleString() : "Never"}</td>
+      <td>${f.last_error ? `<span class="pill block">${esc(f.last_error)}</span>` : `<span class="pill allow">OK</span>`}</td>
+    </tr>`).join("") : `<tr><td colspan="6" style="color:var(--muted)">Click "Sync Feeds Now" to download configured Hagezi feeds.</td></tr>`;
+}
+
+async function syncFeeds() {
+  document.getElementById("feedSummary").textContent = "Syncing blocklists...";
+  await api("/api/feeds/sync", {method: "POST"});
+  loadFeeds(); loadOverview();
+}
+
+async function loadAI() {
+  const d = await api("/api/ai/config");
+  const c = d.config;
+  document.getElementById("aiProvider").value = c.provider || "heuristic";
+  document.getElementById("aiModel").value = c.model || "";
+  document.getElementById("aiEndpoint").value = c.endpoint || "";
+  document.getElementById("aiGrade").value = c.grade_level || "K-12";
+  document.getElementById("aiPrompt").value = c.custom_prompt || "";
+}
+
+async function saveAI() {
+  const st = document.getElementById("aiStatus");
+  st.textContent = "Saving...";
+  try {
+    const res = await api("/api/ai/config", {
+      method: "PUT", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        provider: document.getElementById("aiProvider").value,
+        model: document.getElementById("aiModel").value,
+        endpoint: document.getElementById("aiEndpoint").value,
+        api_key: document.getElementById("aiKey").value,
+        grade_level: document.getElementById("aiGrade").value,
+        custom_prompt: document.getElementById("aiPrompt").value
+      })
+    });
+    document.getElementById("aiKey").value = "";
+    st.textContent = "Saved! Active inspector: " + res.active_name;
+    loadOverview();
+  } catch (err) {
+    st.textContent = "Error: " + err.message;
+  }
+}
+
+function refreshTab(tab) {
+  if (tab === "overview") loadOverview();
+  if (tab === "reviews") loadReviews();
+  if (tab === "audit") loadAudit();
+  if (tab === "lists") loadRules();
+  if (tab === "feeds") loadFeeds();
+  if (tab === "settings") loadAI();
+}
+
+loadOverview();
+setInterval(() => {
+  if (document.getElementById("tab-overview").classList.contains("active")) loadOverview();
+}, 10000);
+</script>
+</body>
+</html>

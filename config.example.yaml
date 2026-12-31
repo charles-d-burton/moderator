@@ -1,0 +1,125 @@
+# Moderator — School Network Content Filter Configuration
+# Copy to config.yaml and customize for your school network.
+
+data_dir: ./data
+
+# Linux gateway eBPF fast-path (requires Linux + CAP_BPF + CAP_NET_ADMIN)
+ebpf:
+  enabled: false             # Set true on Linux gateway server
+  interface: eth1            # LAN-facing interface serving student devices
+  attach_xdp: true           # Drop blacklisted IPs at NIC driver level (XDP)
+  attach_tc: true            # Transparently mark HTTP/HTTPS for TPROXY & bypass whitelisted IPs
+  proxy_mark: 1              # Must match deploy/gateway-setup.sh policy routing fwmark
+  require_attach: false      # If false, falls back gracefully to userspace proxy mode
+  block_ip_on_dns: false     # Optional: also push resolved IPs of blacklisted domains into eBPF
+  bypass_ttl_secs: 300       # How long whitelisted TLS-bypass IPs stay in eBPF fast-path map
+
+# DNS Filter (enforces Hagezi + custom blacklists at DNS layer, feeds eBPF bypass map)
+dns:
+  enabled: true
+  listen_addr: ":5353"       # Use ":53" on dedicated gateway
+  upstreams:
+    - "1.1.1.1:53"
+    - "9.9.9.9:53"
+  sinkhole_ip: ""            # Empty returns NXDOMAIN; set "0.0.0.0" to sinkhole A records
+
+# TLS-Intercepting HTTP/HTTPS Proxy
+proxy:
+  explicit_addr: ":8080"             # Explicit HTTP/HTTPS CONNECT proxy (all OSes / dev testing)
+  transparent_http_addr: ""          # Set ":18080" on Linux gateway with TPROXY
+  transparent_https_addr: ""         # Set ":18443" on Linux gateway with TPROXY
+  max_inspect_body_bytes: 524288     # 512 KB inspected per HTML/text page
+  upstream_timeout_secs: 20
+  allow_subres_from_parent: true     # Allow non-blacklisted CSS/JS/images when parent page is allowed
+  block_page_review_url: "http://localhost:9090"
+
+# Dynamic Root CA used for TLS inspection (install ca.crt on Windows/macOS/Linux clients)
+ca:
+  cert_path: ./data/ca/moderator-ca.crt
+  key_path: ./data/ca/moderator-ca.key
+  organization: "School District Web Moderator"
+  common_name: "Moderator School Inspection Root CA"
+  valid_days: 3650
+
+# External DNS Blocklists (Hagezi compatible: domains, hosts, wildcard, adblock)
+blocklist:
+  sync_interval: "6h"
+  cache_dir: ./data/blocklists
+  feeds:
+    - name: hagezi-pro
+      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt"
+      format: domains
+      enabled: true
+    - name: hagezi-tif
+      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/tif.txt"
+      format: domains
+      enabled: true
+    - name: hagezi-gambling
+      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/gambling.txt"
+      format: domains
+      enabled: false
+    - name: hagezi-nsfw
+      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/nsfw.txt"
+      format: domains
+      enabled: false
+
+# Evaluation order: 1) Blacklist -> 2) Whitelist -> 3) Cached/Teacher Override -> 4) AI Agent
+policy:
+  default_cache_ttl: "24h"
+  blocked_cache_ttl: "6h"
+  fail_closed: true                  # Block uncategorized pages if AI provider errors/times out
+  min_confidence_to_allow: 0.65
+  initial_whitelist:
+    - wikipedia.org
+    - wikimedia.org
+    - khanacademy.org
+    - britannica.com
+    - scholar.google.com
+    - arxiv.org
+    - ncbi.nlm.nih.gov
+    - nasa.gov
+    - loc.gov
+    - pbslearningmedia.org
+  initial_blacklist: []
+  # Domains that skip TLS MITM (e.g., certificate revocation checks, school SSO/MDM)
+  initial_bypass_domains:
+    - ocsp.digicert.com
+    - ocsp.pki.goog
+    - crl.microsoft.com
+
+# Configurable AI Inspection Agent
+# Supported providers:
+#   - openai    (OpenAI, Azure, vLLM, OpenRouter, Groq, LM Studio, any OpenAI-compatible endpoint)
+#   - ollama    (Local on-premise Ollama server — great for FERPA/CIPA privacy!)
+#   - anthropic (Claude Messages API)
+#   - gemini    (Google Gemini generateContent API)
+#   - heuristic (Zero-dependency offline rule/signal classifier for testing/fallback)
+ai:
+  provider: heuristic
+  model: gpt-4o-mini
+  endpoint: ""                       # e.g. "http://localhost:11434" for ollama or "https://api.openai.com/v1"
+  api_key_env: "MODERATOR_AI_API_KEY"
+  timeout_secs: 15
+  max_content_chars: 6000
+  grade_level: "K-12"
+  allowed_topics:
+    - "news and reputable journalism"
+    - "academic and scholarly articles"
+    - "educational tutorials, encyclopedias, and reference material"
+    - "non-malicious source code, developer documentation, and technical Q&A"
+    - "educational videos, lectures, and documentaries"
+    - "government, museum, library, and scientific datasets"
+  blocked_topics:
+    - "adult or sexually explicit content"
+    - "malware, phishing, hacking tools, and proxy/VPN bypass tools"
+    - "gambling, illegal drugs, weapons sales, and self-harm"
+    - "hate speech, graphic violence, and harassment"
+    - "purely recreational gaming, social media feeds, and non-educational distractions"
+  custom_prompt: ""
+
+# Teacher Web Dashboard & REST API
+dashboard:
+  enabled: true
+  listen_addr: ":9090"
+  username: "teacher"
+  password: ""                       # Leave empty for open local dev, or set MODERATOR_ADMIN_PASSWORD

@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+// Moderator eBPF fast-path:
+//   1. XDP ingress: immediately drops packets destined for blacklisted IPs.
+//   2. TC ingress:
+//      - Drops blacklisted IPs
+//      - Passes whitelisted TLS-bypass IPs untouched (no MITM)
+//      - Marks uncategorized HTTP (80) & HTTPS (443) flows with fwmark
+//        so Linux policy routing delivers them to the Go TPROXY socket.
+//      - Emits ring-buffer telemetry events to the Go control plane.
+
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+#include <linux/in.h>
+#include <linux/pkt_cls.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
+
+#define STAT_XDP_TOTAL       0
+#define STAT_XDP_DROPPED     1
+#define STAT_TC_TOTAL        2
+#define STAT_TC_DROPPED      3
+#define STAT_TC_BYPASSED     4
+#define STAT_TC_REDIRECTED   5
+#define STAT_MAX             8
+
+#define EVENT_XDP_DROP       1
+#define EVENT_TC_DROP        2
+#define EVENT_TC_BYPASS      3
+#define EVENT_TC_REDIRECT    4
+
+struct moderator_config {
+	__u32 proxy_mark;
+	__u16 http_port;
+	__u16 https_port;
+	__u32 enable_redirect;
+	__u32 emit_events;
+};
+
+struct flow_event {
+	__u32 src_ip;
+	__u32 dst_ip;
+	__u16 src_port;
+	__u16 dst_port;
+	__u8  proto;
+	__u8  action;
+	__u16 pad;
+};
+
+// IPv4 addresses (network byte order) -> expiry timestamp in ns (0 = permanent)
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 131072);
+	__type(key, __u32);
+	__type(value, __u64);
+} blocked_ips SEC(".maps");
+
+// IPv4 addresses (network byte order) -> expiry timestamp in ns (0 = permanent)
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, __u32);
+	__type(value, __u64);
+} bypass_ips SEC(".maps");
+
+// Single-element runtime configuration map
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct moderator_config);
+} config_map SEC(".maps");
+
+// Per-CPU packet statistics
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, STAT_MAX);
+	__type(key, __u32);
+	__type(value, __u64);
+} stats_map SEC(".maps");
+
+// Ring buffer for kernel -> userspace telemetry
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 256 * 1024);
+} events SEC(".maps");
+
+static __always_inline void inc_stat(__u32 idx) {
+	__u64 *cnt = bpf_map_lookup_elem(&stats_map, &idx);
+	if (cnt) {
+		__sync_fetch_and_add(cnt, 1);
+	}
+}
+
+static __always_inline int is_ip_active(void *map, __u32 ip_be) {
+	__u64 *expiry = bpf_map_lookup_elem(map, &ip_be);
+	if (!expiry) {
+		return 0;
+	}
+	if (*expiry == 0) {
+		return 1;
+	}
+	__u64 now = bpf_ktime_get_ns();
+	return now < *expiry;
+}
+
+static __always_inline void emit_flow_event(
+	__u32 src_ip,
+	__u32 dst_ip,
+	__u16 src_port,
+	__u16 dst_port,
+	__u8 proto,
+	__u8 action
+) {
+	struct flow_event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
+	if (!ev) {
+		return;
+	}
+	ev->src_ip = src_ip;
+	ev->dst_ip = dst_ip;
+	ev->src_port = src_port;
+	ev->dst_port = dst_port;
+	ev->proto = proto;
+	ev->action = action;
+	ev->pad = 0;
+	bpf_ringbuf_submit(ev, 0);
+}
+
+SEC("xdp")
+int xdp_moderator_filter(struct xdp_md *ctx) {
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end) {
+		return XDP_PASS;
+	}
+	if (eth->h_proto != bpf_htons(ETH_P_IP)) {
+		return XDP_PASS;
+	}
+
+	struct iphdr *ip = (void *)(eth + 1);
+	if ((void *)(ip + 1) > data_end) {
+		return XDP_PASS;
+	}
+
+	inc_stat(STAT_XDP_TOTAL);
+
+	if (is_ip_active(&blocked_ips, ip->daddr)) {
+		inc_stat(STAT_XDP_DROPPED);
+		__u32 zero = 0;
+		struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
+		if (cfg && cfg->emit_events) {
+			emit_flow_event(ip->saddr, ip->daddr, 0, 0, ip->protocol, EVENT_XDP_DROP);
+		}
+		return XDP_DROP;
+	}
+
+	return XDP_PASS;
+}
+
+SEC("tc")
+int tc_moderator_redirect(struct __sk_buff *skb) {
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end) {
+		return TC_ACT_OK;
+	}
+	if (eth->h_proto != bpf_htons(ETH_P_IP)) {
+		return TC_ACT_OK;
+	}
+
+	struct iphdr *ip = (void *)(eth + 1);
+	if ((void *)(ip + 1) > data_end) {
+		return TC_ACT_OK;
+	}
+
+	inc_stat(STAT_TC_TOTAL);
+
+	__u32 zero = 0;
+	struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
+
+	// 1. Blacklist fast-drop at TC layer
+	if (is_ip_active(&blocked_ips, ip->daddr)) {
+		inc_stat(STAT_TC_DROPPED);
+		if (cfg && cfg->emit_events) {
+			emit_flow_event(ip->saddr, ip->daddr, 0, 0, ip->protocol, EVENT_TC_DROP);
+		}
+		return TC_ACT_SHOT;
+	}
+
+	if (ip->protocol != IPPROTO_TCP) {
+		return TC_ACT_OK;
+	}
+
+	__u32 ip_hdr_len = (__u32)ip->ihl * 4;
+	if (ip_hdr_len < sizeof(struct iphdr) || ip_hdr_len > 60) {
+		return TC_ACT_OK;
+	}
+
+	struct tcphdr *tcp = (void *)ip + ip_hdr_len;
+	if ((void *)(tcp + 1) > data_end) {
+		return TC_ACT_OK;
+	}
+
+	__u16 dport = bpf_ntohs(tcp->dest);
+	__u16 http_port = cfg && cfg->http_port ? cfg->http_port : 80;
+	__u16 https_port = cfg && cfg->https_port ? cfg->https_port : 443;
+
+	if (dport != http_port && dport != https_port) {
+		return TC_ACT_OK;
+	}
+
+	// 2. Whitelisted / TLS-bypass destinations skip proxy mark
+	if (is_ip_active(&bypass_ips, ip->daddr)) {
+		inc_stat(STAT_TC_BYPASSED);
+		if (cfg && cfg->emit_events && tcp->syn && !tcp->ack) {
+			emit_flow_event(ip->saddr, ip->daddr, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_BYPASS);
+		}
+		return TC_ACT_OK;
+	}
+
+	// 3. Mark uncategorized HTTP/HTTPS traffic for Linux TPROXY delivery to Go proxy
+	if (cfg && cfg->enable_redirect && cfg->proxy_mark != 0) {
+		skb->mark = cfg->proxy_mark;
+		inc_stat(STAT_TC_REDIRECTED);
+		if (cfg->emit_events && tcp->syn && !tcp->ack) {
+			emit_flow_event(ip->saddr, ip->daddr, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_REDIRECT);
+		}
+	}
+
+	return TC_ACT_OK;
+}
+
+char LICENSE[] SEC("license") = "Dual MIT/GPL";

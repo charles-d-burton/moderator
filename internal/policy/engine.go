@@ -1,0 +1,508 @@
+package policy
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/charles-d-burton/moderator/internal/ai"
+	"github.com/charles-d-burton/moderator/internal/blocklist"
+	"github.com/charles-d-burton/moderator/internal/config"
+	"github.com/charles-d-burton/moderator/internal/store"
+)
+
+type Action string
+
+const (
+	ActionAllow  Action = "allow"
+	ActionBlock  Action = "block"
+	ActionNeedAI Action = "need_ai"
+)
+
+// Result describes the policy engine's evaluation for a request.
+type Result struct {
+	Action     Action  `json:"action"`
+	Source     string  `json:"source"` // blacklist, whitelist, cache, teacher_override, ai
+	Category   string  `json:"category"`
+	Reason     string  `json:"reason"`
+	Confidence float64 `json:"confidence"`
+	Scope      string  `json:"scope"`
+	URLKey     string  `json:"url_key"`
+}
+
+// LiveCounters holds lock-free atomic telemetry updated on every request.
+type LiveCounters struct {
+	Evaluations  atomic.Uint64
+	BlacklistHit atomic.Uint64
+	WhitelistHit atomic.Uint64
+	L1CacheHit   atomic.Uint64
+	AIAllowed    atomic.Uint64
+	AIBlocked    atomic.Uint64
+}
+
+type cachedVerdict struct {
+	verdict   store.Verdict
+	expiresAt time.Time
+}
+
+type flightReq struct {
+	key    string
+	page   ai.PageSnapshot
+	respCh chan Result
+}
+
+type flightDone struct {
+	key string
+	res Result
+}
+
+// Engine executes the strict evaluation order:
+//   1. Blacklist (Hagezi DNS blocklists + custom school blacklists) -> BLOCK
+//   2. Whitelist (school/teacher domain & URL allowlists) -> ALLOW
+//   3. Cached verdicts & teacher overrides (lock-free HashTrieMap L1 -> SQLite L2)
+//   4. Configurable AI agent content inspection -> ALLOW or BLOCK (cached)
+//
+// Concurrent AI evaluations for the same URL are coalesced via a channel-based
+// CSP coordinator goroutine (zero mutexes anywhere).
+type Engine struct {
+	cfg        config.PolicyConfig
+	aiCfg      config.AIConfig
+	store      *store.Store
+	lists      *blocklist.Manager
+	inspector  *ai.ConfigurableInspector
+	logger     *slog.Logger
+	flightCh   chan flightReq
+	l1Cache    sync.Map // urlKey -> *cachedVerdict (lock-free HashTrieMap in Go 1.24+)
+	l1Size     atomic.Int64
+	Counters   LiveCounters
+}
+
+func NewEngine(
+	cfg config.PolicyConfig,
+	aiCfg config.AIConfig,
+	st *store.Store,
+	lists *blocklist.Manager,
+	inspector *ai.ConfigurableInspector,
+	logger *slog.Logger,
+) *Engine {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	e := &Engine{
+		cfg:       cfg,
+		aiCfg:     aiCfg,
+		store:     st,
+		lists:     lists,
+		inspector: inspector,
+		logger:    logger,
+		flightCh:  make(chan flightReq, 64),
+	}
+	go e.runFlightCoordinator()
+	return e
+}
+
+// runFlightCoordinator coalesces concurrent AI evaluations for identical URL keys using channels.
+func (e *Engine) runFlightCoordinator() {
+	waiters := make(map[string][]chan Result)
+	doneCh := make(chan flightDone, 64)
+
+	for {
+		select {
+		case req := <-e.flightCh:
+			list, active := waiters[req.key]
+			waiters[req.key] = append(list, req.respCh)
+			if !active {
+				key := req.key
+				page := req.page
+				go func() {
+					timeout := time.Duration(e.inspector.Config().TimeoutSecs) * time.Second
+					if timeout <= 0 {
+						timeout = 15 * time.Second
+					}
+					evalCtx, cancel := context.WithTimeout(context.Background(), timeout+5*time.Second)
+					defer cancel()
+					res := e.runAIEvaluation(evalCtx, key, page)
+					doneCh <- flightDone{key: key, res: res}
+				}()
+			}
+
+		case done := <-doneCh:
+			for _, ch := range waiters[done.key] {
+				ch <- done.res
+			}
+			delete(waiters, done.key)
+		}
+	}
+}
+
+// InvalidateCache removes a single key (or clears L1 if key == "") after teacher overrides.
+func (e *Engine) InvalidateCache(urlKey string) {
+	if urlKey == "" {
+		e.l1Cache.Clear()
+		e.l1Size.Store(0)
+		return
+	}
+	if _, loaded := e.l1Cache.LoadAndDelete(urlKey); loaded {
+		e.l1Size.Add(-1)
+	}
+}
+
+func (e *Engine) putL1(v store.Verdict) {
+	if e.l1Size.Load() > 16384 {
+		e.l1Cache.Clear()
+		e.l1Size.Store(0)
+	}
+	if _, existed := e.l1Cache.Swap(v.URLKey, &cachedVerdict{
+		verdict:   v,
+		expiresAt: v.ExpiresAt,
+	}); !existed {
+		e.l1Size.Add(1)
+	}
+}
+
+func (e *Engine) lookupVerdict(ctx context.Context, key string) *store.Verdict {
+	now := time.Now().UTC()
+	if raw, ok := e.l1Cache.Load(key); ok {
+		cv := raw.(*cachedVerdict)
+		if now.Before(cv.expiresAt) {
+			e.Counters.L1CacheHit.Add(1)
+			v := cv.verdict
+			return &v
+		}
+		if _, loaded := e.l1Cache.LoadAndDelete(key); loaded {
+			e.l1Size.Add(-1)
+		}
+	}
+	v, err := e.store.GetVerdict(ctx, key)
+	if err != nil || v == nil {
+		return nil
+	}
+	e.putL1(*v)
+	return v
+}
+
+// SeedInitialRules inserts configured initial whitelist, blacklist, and bypass rules into SQLite.
+func (e *Engine) SeedInitialRules(ctx context.Context) error {
+	for _, d := range e.cfg.InitialWhitelist {
+		_, _ = e.store.AddRule(ctx, store.Rule{
+			ListType: store.ListWhitelist,
+			Pattern:  d,
+			Notes:    "Initial school whitelist",
+			AddedBy:  "config",
+		})
+	}
+	for _, d := range e.cfg.InitialBlacklist {
+		_, _ = e.store.AddRule(ctx, store.Rule{
+			ListType: store.ListBlacklist,
+			Pattern:  d,
+			Notes:    "Initial school blacklist",
+			AddedBy:  "config",
+		})
+	}
+	for _, d := range e.cfg.InitialBypassDomains {
+		_, _ = e.store.AddRule(ctx, store.Rule{
+			ListType: store.ListBypass,
+			Pattern:  d,
+			Notes:    "Initial TLS bypass",
+			AddedBy:  "config",
+		})
+	}
+	return e.lists.ReloadRules(ctx)
+}
+
+// PreCheck evaluates Stages 1-3 (Blacklist -> Whitelist -> Cached/Teacher Override)
+// without fetching page content. If ActionNeedAI is returned, the caller should
+// fetch/inspect the response body and call EvaluateWithAI.
+func (e *Engine) PreCheck(ctx context.Context, domain, rawURL string) Result {
+	e.Counters.Evaluations.Add(1)
+	domain = blocklist.NormalizeDomain(domain)
+	urlKey := NormalizeURLKey(rawURL, domain)
+
+	// Stage 1: Blacklist ALWAYS takes precedence.
+	if blocked, matched, src := e.lists.CheckBlacklist(domain, rawURL); blocked {
+		e.Counters.BlacklistHit.Add(1)
+		return Result{
+			Action:     ActionBlock,
+			Source:     "blacklist",
+			Category:   src,
+			Reason:     fmt.Sprintf("Matched blacklist rule %q (%s)", matched, src),
+			Confidence: 1.0,
+			Scope:      "domain",
+			URLKey:     urlKey,
+		}
+	}
+
+	// Stage 2: Whitelist.
+	if allowed, matched, src := e.lists.CheckWhitelist(domain, rawURL); allowed {
+		e.Counters.WhitelistHit.Add(1)
+		return Result{
+			Action:     ActionAllow,
+			Source:     "whitelist",
+			Category:   src,
+			Reason:     fmt.Sprintf("Matched whitelist rule %q", matched),
+			Confidence: 1.0,
+			Scope:      "domain",
+			URLKey:     urlKey,
+		}
+	}
+
+	// Stage 3: Cached Verdict / Teacher Override (page-level first, then domain-scoped).
+	if v := e.lookupVerdict(ctx, urlKey); v != nil {
+		src := "cache"
+		if v.Source == "teacher_override" {
+			src = "teacher_override"
+		}
+		return Result{
+			Action:     Action(v.Action),
+			Source:     src,
+			Category:   v.Category,
+			Reason:     v.Reason,
+			Confidence: v.Confidence,
+			Scope:      v.Scope,
+			URLKey:     urlKey,
+		}
+	}
+
+	domainKey := "domain:" + domain
+	if v := e.lookupVerdict(ctx, domainKey); v != nil && v.Scope == "domain" {
+		src := "cache"
+		if v.Source == "teacher_override" {
+			src = "teacher_override"
+		}
+		return Result{
+			Action:     Action(v.Action),
+			Source:     src,
+			Category:   v.Category,
+			Reason:     v.Reason,
+			Confidence: v.Confidence,
+			Scope:      v.Scope,
+			URLKey:     domainKey,
+		}
+	}
+
+	// Stage 4 required: neither blacklisted, whitelisted, nor cached.
+	return Result{
+		Action: ActionNeedAI,
+		URLKey: urlKey,
+	}
+}
+
+// IsURLAllowedCached checks whether a Referer URL is whitelisted or has a cached allow verdict.
+func (e *Engine) IsURLAllowedCached(ctx context.Context, rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	res := e.PreCheck(ctx, u.Hostname(), rawURL)
+	return res.Action == ActionAllow
+}
+
+// EvaluateWithAI runs Stage 4 (AI content inspection) via the channel singleflight coordinator.
+func (e *Engine) EvaluateWithAI(ctx context.Context, page ai.PageSnapshot) Result {
+	domain := blocklist.NormalizeDomain(page.Domain)
+	urlKey := NormalizeURLKey(page.URL, domain)
+
+	respCh := make(chan Result, 1)
+	e.flightCh <- flightReq{key: urlKey, page: page, respCh: respCh}
+
+	select {
+	case res := <-respCh:
+		return res
+	case <-ctx.Done():
+		return e.fallbackOnError(urlKey, ctx.Err())
+	}
+}
+
+func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.PageSnapshot) Result {
+	domain := blocklist.NormalizeDomain(page.Domain)
+	dec, err := e.inspector.Inspect(ctx, page)
+	if err != nil {
+		e.logger.Warn("AI inspection failed", "url", page.URL, "provider", e.inspector.Name(), "err", err)
+		return e.fallbackOnError(urlKey, err)
+	}
+
+	action := ActionBlock
+	reason := dec.Reason
+	if dec.Allow {
+		if dec.Confidence >= e.cfg.MinConfidenceToAllow || dec.Confidence == 0 {
+			action = ActionAllow
+		} else {
+			reason = fmt.Sprintf("AI confidence (%.2f) below minimum allow threshold (%.2f): %s",
+				dec.Confidence, e.cfg.MinConfidenceToAllow, dec.Reason)
+		}
+	}
+
+	if action == ActionAllow {
+		e.Counters.AIAllowed.Add(1)
+	} else {
+		e.Counters.AIBlocked.Add(1)
+	}
+
+	ttl := e.cfg.DefaultCacheDuration()
+	if action == ActionBlock {
+		ttl = e.cfg.BlockedCacheDuration()
+	}
+	if dec.SuggestedTTLSeconds > 60 {
+		suggested := time.Duration(dec.SuggestedTTLSeconds) * time.Second
+		if suggested < ttl {
+			ttl = suggested
+		}
+	}
+
+	saveKey := urlKey
+	scope := dec.Scope
+	if scope == "domain" {
+		saveKey = "domain:" + domain
+	} else {
+		scope = "page"
+	}
+
+	verdict := store.Verdict{
+		URLKey:     saveKey,
+		Domain:     domain,
+		Action:     string(action),
+		Source:     "ai",
+		Category:   dec.Category,
+		Confidence: dec.Confidence,
+		Reason:     reason,
+		Scope:      scope,
+		ExpiresAt:  time.Now().UTC().Add(ttl),
+	}
+	_ = e.store.SaveVerdict(ctx, verdict)
+	e.putL1(verdict)
+
+	return Result{
+		Action:     action,
+		Source:     "ai",
+		Category:   dec.Category,
+		Reason:     reason,
+		Confidence: dec.Confidence,
+		Scope:      scope,
+		URLKey:     saveKey,
+	}
+}
+
+func (e *Engine) fallbackOnError(urlKey string, err error) Result {
+	if e.cfg.FailClosed {
+		return Result{
+			Action:     ActionBlock,
+			Source:     "ai_error",
+			Category:   "error",
+			Reason:     fmt.Sprintf("AI inspection unavailable (fail-closed policy): %v", err),
+			Confidence: 0,
+			Scope:      "page",
+			URLKey:     urlKey,
+		}
+	}
+	return Result{
+		Action:     ActionAllow,
+		Source:     "ai_error",
+		Category:   "error",
+		Reason:     fmt.Sprintf("AI inspection unavailable (fail-open policy): %v", err),
+		Confidence: 0,
+		Scope:      "page",
+		URLKey:     urlKey,
+	}
+}
+
+// RecordAudit writes a decision audit entry.
+func (e *Engine) RecordAudit(ctx context.Context, clientIP, method, domain, rawURL string, res Result, latency time.Duration) {
+	_ = e.store.LogAudit(ctx, store.AuditEntry{
+		Timestamp:  time.Now().UTC(),
+		ClientIP:   clientIP,
+		Method:     method,
+		Domain:     blocklist.NormalizeDomain(domain),
+		URL:        rawURL,
+		Action:     string(res.Action),
+		Source:     res.Source,
+		Category:   res.Category,
+		Reason:     res.Reason,
+		Confidence: res.Confidence,
+		LatencyMs:  latency.Milliseconds(),
+	})
+}
+
+// SimulateURL runs the complete evaluation pipeline (including fetching the page if uncategorized)
+// so teachers can preview how Moderator treats any URL from the dashboard.
+func (e *Engine) SimulateURL(ctx context.Context, rawURL string) (Result, *ai.PageSnapshot, error) {
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		rawURL = "https://" + rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return Result{}, nil, fmt.Errorf("invalid URL %q", rawURL)
+	}
+	domain := blocklist.NormalizeDomain(u.Hostname())
+
+	pre := e.PreCheck(ctx, domain, rawURL)
+	if pre.Action != ActionNeedAI {
+		return pre, nil, nil
+	}
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return Result{}, nil, err
+	}
+	req.Header.Set("User-Agent", "Moderator-School-Inspector/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return e.fallbackOnError(pre.URLKey, err), nil, nil
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	snap := ai.ExtractPage(rawURL, domain, resp.Header.Get("Content-Type"), resp.StatusCode, body, e.inspector.Config().MaxContentChars)
+	res := e.EvaluateWithAI(ctx, snap)
+	return res, &snap, nil
+}
+
+// NormalizeURLKey builds a stable page-level cache key preserving significant
+// content-identifying query params while stripping noisy tracking params.
+func NormalizeURLKey(rawURL, fallbackDomain string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return blocklist.NormalizeDomain(fallbackDomain) + "/"
+	}
+	host := blocklist.NormalizeDomain(u.Hostname())
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	if len(path) > 1 {
+		path = strings.TrimRight(path, "/")
+	}
+
+	q := u.Query()
+	if len(q) == 0 {
+		return host + path
+	}
+
+	keepKeys := make([]string, 0, len(q))
+	for k := range q {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "utm_") || lk == "fbclid" || lk == "gclid" || lk == "mc_cid" || lk == "mc_eid" || lk == "ref" {
+			continue
+		}
+		keepKeys = append(keepKeys, k)
+	}
+	if len(keepKeys) == 0 {
+		return host + path
+	}
+	slices.Sort(keepKeys)
+	parts := make([]string, 0, len(keepKeys))
+	for _, k := range keepKeys {
+		vals := slices.Clone(q[k])
+		slices.Sort(vals)
+		parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(strings.Join(vals, ",")))
+	}
+	return host + path + "?" + strings.Join(parts, "&")
+}
