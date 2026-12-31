@@ -15,7 +15,7 @@ WG_PORT="${WG_PORT:-51820}"
 WG_ADDR="${WG_ADDR:-10.100.0.1/16}"
 WAN_IFACE="${WAN_IFACE:-$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')}"
 KEY_DIR="/etc/wireguard"
-KEY_FILE="${KEY_DIR}/${WG_IFACE}.key"
+KEY_FILE="${KEY_DIR}/moderator-${WG_IFACE}.key"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "ERROR: Please run as root (sudo)." >&2
