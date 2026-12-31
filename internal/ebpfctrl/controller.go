@@ -267,9 +267,20 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		}
 	}
 
+	bypassMap := coll.Maps["bypass_ips"]
+	// Auto-exclude all local host IPv4 addresses from TC TPROXY redirection & QUIC drops
+	// so single-NIC (LAN == WAN) gateways never intercept traffic destined for the host itself.
+	if bypassMap != nil {
+		for _, ip := range localHostIPv4s() {
+			if err := putIPMap(bypassMap, ip, 0); err == nil {
+				c.logger.Info("added local gateway IP to eBPF bypass_ips", "ip", ip.String())
+			}
+		}
+	}
+
 	c.maps.Store(&bpfMapRefs{
 		blockedMap: coll.Maps["blocked_ips"],
-		bypassMap:  coll.Maps["bypass_ips"],
+		bypassMap:  bypassMap,
 		statsMap:   coll.Maps["stats_map"],
 	})
 	c.flags.Or(flagActive)
@@ -465,6 +476,26 @@ func ipv4ToKey(ip net.IP) (uint32, bool) {
 		return 0, false
 	}
 	return binary.LittleEndian.Uint32(v4), true
+}
+
+func localHostIPv4s() []net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var out []net.IP
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		v4 := ipNet.IP.To4()
+		if v4 == nil || v4.IsLoopback() {
+			continue
+		}
+		out = append(out, v4)
+	}
+	return out
 }
 
 func expiryKtime(ttl time.Duration) uint64 {

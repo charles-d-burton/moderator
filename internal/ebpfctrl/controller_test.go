@@ -37,3 +37,12 @@ func TestControllerDisabledGracefulStart(t *testing.T) {
 		t.Fatalf("expected Active=false when disabled")
 	}
 }
+
+func TestLocalHostIPv4sExcludesLoopback(t *testing.T) {
+	ips := localHostIPv4s()
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.To4() == nil {
+			t.Errorf("unexpected non-IPv4 or loopback address: %v", ip)
+		}
+	}
+}
