@@ -84,9 +84,18 @@ func NewRunner(client *statusipc.Client, logger *slog.Logger) *Runner {
 		logger:       logger,
 		pollInterval: 2 * time.Second,
 		pixmaps: map[statusipc.State][]sniPixmap{
-			statusipc.StateActive:     {{Width: 32, Height: 32, Pixels: RenderShieldARGB32(statusipc.StateActive, 32)}},
-			statusipc.StateConnecting: {{Width: 32, Height: 32, Pixels: RenderShieldARGB32(statusipc.StateConnecting, 32)}},
-			statusipc.StateInactive:   {{Width: 32, Height: 32, Pixels: RenderShieldARGB32(statusipc.StateInactive, 32)}},
+			statusipc.StateActive: {
+				{Width: 24, Height: 24, Pixels: RenderShieldARGB32(statusipc.StateActive, 24)},
+				{Width: 48, Height: 48, Pixels: RenderShieldARGB32(statusipc.StateActive, 48)},
+			},
+			statusipc.StateConnecting: {
+				{Width: 24, Height: 24, Pixels: RenderShieldARGB32(statusipc.StateConnecting, 24)},
+				{Width: 48, Height: 48, Pixels: RenderShieldARGB32(statusipc.StateConnecting, 48)},
+			},
+			statusipc.StateInactive: {
+				{Width: 24, Height: 24, Pixels: RenderShieldARGB32(statusipc.StateInactive, 24)},
+				{Width: 48, Height: 48, Pixels: RenderShieldARGB32(statusipc.StateInactive, 48)},
+			},
 		},
 	}
 	r.snap.Store(&statusipc.Snapshot{
@@ -119,18 +128,24 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	propsSpec := map[string]map[string]*prop.Prop{
 		sniInterface: {
-			"Category":          {Value: "SystemServices", Writable: false, Emit: prop.EmitConst},
-			"Id":                {Value: "moderator-agent", Writable: false, Emit: prop.EmitConst},
-			"Title":             {Value: "Moderator", Writable: false, Emit: prop.EmitTrue},
-			"Status":            {Value: "Active", Writable: false, Emit: prop.EmitTrue},
-			"WindowId":          {Value: int32(0), Writable: false, Emit: prop.EmitConst},
-			"IconName":          {Value: "", Writable: false, Emit: prop.EmitTrue},
-			"IconPixmap":        {Value: r.pixmaps[statusipc.StateConnecting], Writable: false, Emit: prop.EmitTrue},
-			"OverlayIconName":   {Value: "", Writable: false, Emit: prop.EmitConst},
-			"AttentionIconName": {Value: "", Writable: false, Emit: prop.EmitConst},
-			"ItemIsMenu":        {Value: true, Writable: false, Emit: prop.EmitConst},
-			"Menu":              {Value: menuPath, Writable: false, Emit: prop.EmitConst},
-			"ToolTip":           {Value: r.buildToolTip(r.current()), Writable: false, Emit: prop.EmitTrue},
+			"Category":                {Value: "SystemServices", Writable: false, Emit: prop.EmitConst},
+			"Id":                      {Value: "moderator-agent", Writable: false, Emit: prop.EmitConst},
+			"Title":                   {Value: "Moderator", Writable: false, Emit: prop.EmitTrue},
+			"Status":                  {Value: "Active", Writable: false, Emit: prop.EmitTrue},
+			"WindowId":                {Value: int32(0), Writable: false, Emit: prop.EmitConst},
+			"IconName":                {Value: "", Writable: false, Emit: prop.EmitTrue},
+			"IconThemePath":           {Value: "", Writable: false, Emit: prop.EmitConst},
+			"IconPixmap":              {Value: r.pixmaps[statusipc.StateConnecting], Writable: false, Emit: prop.EmitTrue},
+			"IconAccessibleDesc":      {Value: "Moderator", Writable: false, Emit: prop.EmitConst},
+			"OverlayIconName":         {Value: "", Writable: false, Emit: prop.EmitConst},
+			"OverlayIconPixmap":       {Value: []sniPixmap{}, Writable: false, Emit: prop.EmitConst},
+			"AttentionIconName":       {Value: "", Writable: false, Emit: prop.EmitConst},
+			"AttentionIconPixmap":     {Value: []sniPixmap{}, Writable: false, Emit: prop.EmitConst},
+			"AttentionMovieName":      {Value: "", Writable: false, Emit: prop.EmitConst},
+			"AttentionAccessibleDesc": {Value: "", Writable: false, Emit: prop.EmitConst},
+			"ItemIsMenu":              {Value: true, Writable: false, Emit: prop.EmitConst},
+			"Menu":                    {Value: menuPath, Writable: false, Emit: prop.EmitConst},
+			"ToolTip":                 {Value: r.buildToolTip(r.current()), Writable: false, Emit: prop.EmitTrue},
 		},
 	}
 	sniProps, err := prop.Export(conn, sniPath, propsSpec)
@@ -194,9 +209,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	_ = conn.Export(introspect.NewIntrospectable(menuIntro), menuPath, "org.freedesktop.DBus.Introspectable")
 
 	// Register with desktop StatusNotifierWatcher (Ubuntu/GNOME/KDE/COSMIC).
-	r.registerWatcher()
+	registered := r.registerWatcher()
 
-	// Watch for StatusNotifierWatcher restarts (e.g. gnome-shell, plasmashell, cosmic-panel restart).
+	// Watch for StatusNotifierWatcher restarts (e.g. gnome-shell, plasmashell, cosmic-panel/status-area enabled).
 	_ = conn.AddMatchSignal(
 		dbus.WithMatchInterface("org.freedesktop.DBus"),
 		dbus.WithMatchMember("NameOwnerChanged"),
@@ -205,7 +220,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	sigCh := make(chan *dbus.Signal, 8)
 	conn.Signal(sigCh)
 
-	r.logger.Info("Linux StatusNotifierItem tray running (Ubuntu/GNOME/KDE/COSMIC)", "bus", r.busName)
+	r.logger.Info("Linux StatusNotifierItem tray running (Ubuntu/GNOME/KDE/COSMIC)", "bus", r.busName, "watcher_registered", registered)
 
 	// Poll moderator-agentd status and push live updates to the desktop tray icon.
 	r.pollOnce(ctx)
@@ -220,20 +235,25 @@ func (r *Runner) Run(ctx context.Context) error {
 			if sig != nil && len(sig.Body) >= 3 {
 				if newOwner, ok := sig.Body[2].(string); ok && newOwner != "" {
 					r.logger.Info("StatusNotifierWatcher appeared; re-registering tray icon")
-					r.registerWatcher()
+					registered = r.registerWatcher()
 				}
 			}
 		case <-ticker.C:
+			if !registered {
+				registered = r.registerWatcher()
+			}
 			r.pollOnce(ctx)
 		}
 	}
 }
 
-func (r *Runner) registerWatcher() {
+func (r *Runner) registerWatcher() bool {
 	obj := r.conn.Object(watcherBus, watcherPath)
 	if err := obj.Call(watcherIface+".RegisterStatusNotifierItem", 0, r.busName).Err; err != nil {
-		r.logger.Warn("StatusNotifierWatcher registration deferred (will retry when desktop panel is ready)", "err", err)
+		return false
 	}
+	r.logger.Info("registered tray icon with StatusNotifierWatcher", "bus", r.busName)
+	return true
 }
 
 func (r *Runner) pollOnce(ctx context.Context) {
