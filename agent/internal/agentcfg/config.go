@@ -21,7 +21,10 @@ type Config struct {
 	StatusSocketPath string `yaml:"status_socket_path"` // Unix socket (Linux/macOS) for unprivileged tray app
 	StatusHTTPAddr   string `yaml:"status_http_addr"`   // Loopback fallback (Windows / dev), e.g. "127.0.0.1:41900"
 	PortalURL        string `yaml:"portal_url"`         // Central Moderator server URL (e.g. https://moderator.school.edu)
+	EnrollToken      string `yaml:"enroll_token,omitempty"` // Pre-baked MDM token for automatic zero-touch first-boot enrollment
+	AutoInstallCA    bool   `yaml:"auto_install_ca"`    // Automatically install School Root CA into OS trust store on enrollment
 	StudentEmail     string `yaml:"student_email"`
+	StudentName      string `yaml:"student_name,omitempty"`
 	DeviceName       string `yaml:"device_name"`
 
 	Tunnel TunnelConfig `yaml:"tunnel"`
@@ -59,6 +62,7 @@ func Default() *Config {
 		DataDir:          dataDir,
 		StatusSocketPath: sockPath,
 		StatusHTTPAddr:   "127.0.0.1:41900",
+		AutoInstallCA:    true,
 		DeviceName:       hostname,
 		Tunnel: TunnelConfig{
 			InterfaceName: iface,

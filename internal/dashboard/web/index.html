@@ -163,7 +163,7 @@
         <button class="btn" onclick="addStudent()">Enroll / Bind IP</button>
       </div>
       <table>
-        <thead><tr><th>Name</th><th>Email</th><th>Device IP</th><th>Activity</th></tr></thead>
+        <thead><tr><th>Name</th><th>Email</th><th>Device IP</th><th>Activity</th><th class="admin-only">Pre-Configured Installer</th></tr></thead>
         <tbody id="studentsBody"></tbody>
       </table>
     </div>
@@ -455,13 +455,19 @@ async function createClassroom() {
 async function loadStudents(classroomID) {
   const qs = classroomID ? `?classroom_id=${classroomID}` : "";
   const rows = await api("/api/students" + qs);
+  const isAdmin = CURRENT_USER.role === "admin";
   document.getElementById("studentsBody").innerHTML = rows.length ? rows.map(s => `
     <tr>
       <td>${esc(s.full_name || s.email)}</td>
       <td class="mono">${esc(s.email)}</td>
       <td class="mono">${esc(s.device_ip || "(unbound)")}</td>
       <td><button class="btn sec sm" onclick="viewStudentActivity(${s.id})">Inspect Activity</button></td>
-    </tr>`).join("") : `<tr><td colspan="4" style="color:var(--muted)">No students enrolled yet.</td></tr>`;
+      ${isAdmin ? `<td>
+        <a class="btn sec sm" href="/api/agents/package?student_email=${encodeURIComponent(s.email)}&os=linux">Linux</a>
+        <a class="btn sec sm" href="/api/agents/package?student_email=${encodeURIComponent(s.email)}&os=macos">macOS</a>
+        <a class="btn sec sm" href="/api/agents/package?student_email=${encodeURIComponent(s.email)}&os=windows">Win</a>
+      </td>` : ''}
+    </tr>`).join("") : `<tr><td colspan="5" style="color:var(--muted)">No students enrolled yet.</td></tr>`;
 }
 
 async function loadStudentsDropdown() {

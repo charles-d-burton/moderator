@@ -18,6 +18,26 @@ Completely standalone Go module (`github.com/charles-d-burton/moderator-agent`) 
    - **Linux:** Pure-Go D-Bus **`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`** (zero CGo, zero GTK/Qt deps) with embedded ARGB32 shield pixmaps and automatic `StatusNotifierWatcher` restart recovery — works natively on **Ubuntu**, **GNOME** (with AppIndicator), **KDE Plasma (X11 & Wayland)**, and **System76 COSMIC**.
    - **Tamper-resistant:** Runs unprivileged with no Quit/Disable menu action; students cannot stop `moderator-agentd`.
 
+## Build Pre-Configured Auto-Starting Student Packages (`.deb`, Windows `.zip`, macOS `.tar.gz`)
+
+Generate zero-touch installers pre-configured with a student's email, portal URL, MDM enrollment token, and School Root CA — each package automatically installs the Root CA, starts `moderator-agentd` on install & boot, and starts `moderator-tray` on install & desktop login:
+
+```bash
+cd agent
+./scripts/package-student.sh \
+  --student-email alice@school.edu \
+  --student-name "Alice Smith" \
+  --portal-url https://moderator.school.edu \
+  --enroll-token "YOUR_MDM_TOKEN" \
+  --ca-cert ../data/ca/moderator-ca.crt \
+  --target all
+```
+
+Or generate packages for an entire class/school from a CSV (`email,name`):
+```bash
+./scripts/package-student.sh --csv students.csv --portal-url https://moderator.school.edu --enroll-token "YOUR_MDM_TOKEN" --target deb
+```
+
 ## Build & Local Tray Preview
 
 ```bash

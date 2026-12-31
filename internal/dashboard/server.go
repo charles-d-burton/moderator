@@ -177,6 +177,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/users", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleCreateUser)))
 	s.mux.Handle("DELETE /api/users/{id}", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleDeleteUser)))
 	s.mux.Handle("POST /api/devices/checkin", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleDeviceCheckin)))
+	s.mux.Handle("GET /api/agents/package", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleDownloadStudentPackage)))
 
 	// 4. Embedded Web UI assets (login.html & logo.png public; index.html protected).
 	sub, _ := fs.Sub(webFS, "web")

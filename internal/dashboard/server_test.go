@@ -163,6 +163,19 @@ func TestRoleBasedAccessControlAdminVsTeacher(t *testing.T) {
 		t.Fatalf("agent heartbeat failed: err=%v status=%v", err, hbResp)
 	}
 	_ = hbResp.Body.Close()
+
+	// Admin can download pre-configured Linux & Windows student installer bundles; Teacher gets 403!
+	pkgAdmin, err := adminClient.Get(ts.URL + "/api/agents/package?student_email=alice@school.edu&os=windows")
+	if err != nil || pkgAdmin.StatusCode != http.StatusOK || pkgAdmin.Header.Get("Content-Type") != "application/zip" {
+		t.Fatalf("admin windows package download failed: err=%v status=%v ct=%q", err, pkgAdmin.StatusCode, pkgAdmin.Header.Get("Content-Type"))
+	}
+	_ = pkgAdmin.Body.Close()
+
+	pkgTeacher, _ := teacherClient.Get(ts.URL + "/api/agents/package?student_email=alice@school.edu&os=linux")
+	if pkgTeacher.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for teacher downloading student installer package, got %d", pkgTeacher.StatusCode)
+	}
+	_ = pkgTeacher.Body.Close()
 }
 
 func loginClient(t *testing.T, baseURL, email, password string) *http.Client {

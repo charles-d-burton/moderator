@@ -6,11 +6,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/charles-d-burton/moderator-agent/internal/agentcfg"
+	"github.com/charles-d-burton/moderator-agent/internal/cainstall"
 	"github.com/charles-d-burton/moderator-agent/internal/enroll"
 	"github.com/charles-d-burton/moderator-agent/internal/statusipc"
 	"github.com/charles-d-burton/moderator-agent/internal/tunnel"
@@ -19,9 +19,9 @@ import (
 func main() {
 	var (
 		configPath   = flag.String("config", "", "Path to agent.yaml (default: /etc/moderator-agent/agent.yaml or local)")
-		enrollURL    = flag.String("enroll-url", "", "Moderator server URL for device enrollment")
-		enrollToken  = flag.String("enroll-token", "", "District MDM enrollment token")
-		studentEmail = flag.String("student-email", "", "Student email to bind to this device during enrollment")
+		enrollURL    = flag.String("enroll-url", "", "Moderator server URL for device enrollment (overrides config.portal_url)")
+		enrollToken  = flag.String("enroll-token", "", "District MDM enrollment token (overrides config.enroll_token)")
+		studentEmail = flag.String("student-email", "", "Student email to bind to this device")
 		portalURL    = flag.String("portal-url", "", "Override Moderator portal URL")
 		dryRun       = flag.Bool("dry-run", false, "Run status IPC without creating a TUN device (for testing the tray UI locally)")
 		sockPath     = flag.String("status-socket", "", "Override read-only Unix status socket path")
@@ -48,45 +48,17 @@ func main() {
 	if *portalURL != "" {
 		cfg.PortalURL = *portalURL
 	}
+	if *enrollURL != "" {
+		cfg.PortalURL = *enrollURL
+	}
+	if *enrollToken != "" {
+		cfg.EnrollToken = *enrollToken
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Optional one-shot device enrollment with central Moderator server.
-	enrollClient := enroll.NewClient()
-	if *enrollURL != "" {
-		logger.Info("enrolling student device with Moderator server", "url", *enrollURL, "student", cfg.StudentEmail)
-		res, err := enrollClient.Enroll(ctx, *enrollURL, enroll.EnrollRequest{
-			EnrollToken:  *enrollToken,
-			StudentEmail: cfg.StudentEmail,
-			DeviceName:   cfg.DeviceName,
-			PublicKey:    cfg.Tunnel.PublicKeyBase64,
-		})
-		if err != nil {
-			logger.Error("device enrollment failed", "err", err)
-			os.Exit(1)
-		}
-		cfg.PortalURL = res.PortalURL
-		cfg.Tunnel.AddressCIDR = res.TunnelIP
-		cfg.Tunnel.DNSServer = res.DNSServer
-		cfg.Tunnel.GatewayPublicKey = res.GatewayPublicKey
-		cfg.Tunnel.GatewayEndpoint = res.GatewayEndpoint
-
-		if res.CACertPEM != "" {
-			caPath := filepath.Join(cfg.DataDir, "moderator-ca.crt")
-			_ = os.MkdirAll(filepath.Dir(caPath), 0o755)
-			_ = os.WriteFile(caPath, []byte(res.CACertPEM), 0o644)
-			logger.Info("saved School Root CA", "path", caPath)
-		}
-		if *configPath != "" {
-			if err := cfg.Save(*configPath); err != nil {
-				logger.Warn("could not persist enrolled config", "path", *configPath, "err", err)
-			}
-		}
-		logger.Info("device enrolled successfully", "tunnel_ip", cfg.Tunnel.AddressCIDR, "gateway", cfg.Tunnel.GatewayEndpoint)
-	}
-
-	// Start read-only local status IPC server immediately for the desktop tray app.
+	// Start read-only local status IPC server immediately so the tray icon shows status right away.
 	ipcSrv := statusipc.NewServer(cfg.StatusSocketPath, cfg.StatusHTTPAddr)
 	if err := ipcSrv.Start(ctx); err != nil {
 		logger.Error("failed starting status IPC server", "err", err)
@@ -108,6 +80,18 @@ func main() {
 		logger.Info("running in --dry-run mode; launch moderator-tray to inspect the status bar icon")
 		<-ctx.Done()
 		return
+	}
+
+	// Zero-touch first-boot enrollment: if a pre-configured package provided portal_url +
+	// enroll_token + student_email (and tunnel isn't enrolled yet), retry until network is ready,
+	// install the School Root CA, and persist the assigned tunnel config automatically.
+	enrollClient := enroll.NewClient()
+	needsEnroll := cfg.Tunnel.AddressCIDR == "" || cfg.Tunnel.GatewayPublicKey == "" || cfg.Tunnel.GatewayEndpoint == ""
+	if needsEnroll && cfg.PortalURL != "" && cfg.EnrollToken != "" {
+		if err := autoEnrollLoop(ctx, logger, enrollClient, ipcSrv, cfg, *configPath); err != nil {
+			logger.Error("enrollment aborted", "err", err)
+			return
+		}
 	}
 
 	// Start virtual TUN WireGuard interface and configure split-default OS routes.
@@ -163,6 +147,72 @@ func main() {
 		case <-hbTicker.C:
 			if cfg.PortalURL != "" && cfg.Tunnel.PublicKeyBase64 != "" {
 				_ = enrollClient.Heartbeat(ctx, cfg.PortalURL, cfg.Tunnel.PublicKeyBase64)
+			}
+		}
+	}
+}
+
+func autoEnrollLoop(
+	ctx context.Context,
+	logger *slog.Logger,
+	client *enroll.Client,
+	ipcSrv *statusipc.Server,
+	cfg *agentcfg.Config,
+	configPath string,
+) error {
+	backoff := 2 * time.Second
+	for {
+		ipcSrv.Update(statusipc.Snapshot{
+			State:        statusipc.StateConnecting,
+			Detail:       "Enrolling student device with school gateway...",
+			StudentEmail: cfg.StudentEmail,
+			PortalURL:    cfg.PortalURL,
+		})
+
+		res, err := client.Enroll(ctx, cfg.PortalURL, enroll.EnrollRequest{
+			EnrollToken:  cfg.EnrollToken,
+			StudentEmail: cfg.StudentEmail,
+			DeviceName:   cfg.DeviceName,
+			PublicKey:    cfg.Tunnel.PublicKeyBase64,
+		})
+		if err == nil {
+			if res.PortalURL != "" {
+				cfg.PortalURL = res.PortalURL
+			}
+			cfg.Tunnel.AddressCIDR = res.TunnelIP
+			cfg.Tunnel.DNSServer = res.DNSServer
+			cfg.Tunnel.GatewayPublicKey = res.GatewayPublicKey
+			cfg.Tunnel.GatewayEndpoint = res.GatewayEndpoint
+			// Clear the one-time enrollment token after persisting assigned tunnel config.
+			cfg.EnrollToken = ""
+
+			if cfg.AutoInstallCA && res.CACertPEM != "" {
+				if cerr := cainstall.InstallRootCA(cfg.DataDir, []byte(res.CACertPEM)); cerr != nil {
+					logger.Warn("could not install Root CA into OS trust store", "err", cerr)
+				} else {
+					logger.Info("installed School Root CA into OS trust store")
+				}
+			}
+			if configPath != "" {
+				if serr := cfg.Save(configPath); serr != nil {
+					logger.Warn("could not save enrolled agent.yaml", "path", configPath, "err", serr)
+				}
+			}
+			logger.Info("zero-touch device enrollment completed",
+				"student", cfg.StudentEmail,
+				"tunnel_ip", cfg.Tunnel.AddressCIDR,
+				"gateway", cfg.Tunnel.GatewayEndpoint,
+			)
+			return nil
+		}
+
+		logger.Warn("waiting to enroll device with Moderator server", "url", cfg.PortalURL, "retry_in", backoff, "err", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+			if backoff < 30*time.Second {
+				backoff *= 2
 			}
 		}
 	}
