@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +33,7 @@ var webFS embed.FS
 // Server exposes the Role-Based Teacher & Administrator Portal and REST API.
 type Server struct {
 	cfg        config.DashboardConfig
+	agentCfg   config.AgentGatewayConfig
 	store      *store.Store
 	lists      *blocklist.Manager
 	engine     *policy.Engine
@@ -86,6 +89,10 @@ func NewServer(
 	return s
 }
 
+func (s *Server) SetAgentGatewayConfig(cfg config.AgentGatewayConfig) {
+	s.agentCfg = cfg
+}
+
 func (s *Server) Handler() http.Handler {
 	return s.mux
 }
@@ -132,8 +139,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /auth/oidc/{provider}/callback", s.handleOIDCCallback)
 	s.mux.HandleFunc("OPTIONS /api/reviews", s.handleCORSOptions)
 	s.mux.HandleFunc("POST /api/reviews", s.handleCreateReview)
+	s.mux.HandleFunc("POST /api/agents/enroll", s.handleAgentEnroll)
+	s.mux.HandleFunc("POST /api/agents/heartbeat", s.handleAgentHeartbeat)
 
 	// 2. Authenticated Teacher + Admin endpoints (data automatically scoped by role!).
+	s.mux.Handle("GET /api/agents", s.authMgr.RequireAuth(http.HandlerFunc(s.handleListAgents)))
 	s.mux.Handle("GET /api/auth/me", s.authMgr.RequireAuth(http.HandlerFunc(s.handleMe)))
 	s.mux.Handle("GET /api/overview", s.authMgr.RequireAuth(http.HandlerFunc(s.handleOverview)))
 	s.mux.Handle("GET /api/audit", s.authMgr.RequireAuth(http.HandlerFunc(s.handleListAudit)))
@@ -685,6 +695,110 @@ func (s *Server) handleDeviceCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		EnrollToken  string `json:"enroll_token"`
+		StudentEmail string `json:"student_email"`
+		DeviceName   string `json:"device_name"`
+		PublicKey    string `json:"public_key"`
+		OS           string `json:"os"`
+		AgentVersion string `json:"agent_version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if s.agentCfg.EnrollToken == "" ||
+		subtle.ConstantTimeCompare([]byte(body.EnrollToken), []byte(s.agentCfg.EnrollToken)) != 1 {
+		writeErr(w, http.StatusUnauthorized, "invalid enrollment token")
+		return
+	}
+	if strings.TrimSpace(body.PublicKey) == "" {
+		writeErr(w, http.StatusBadRequest, "public_key is required")
+		return
+	}
+
+	var studentID int64
+	studentEmail := strings.ToLower(strings.TrimSpace(body.StudentEmail))
+	peer, err := s.store.UpsertDevicePeer(r.Context(), store.DevicePeer{
+		StudentEmail: studentEmail,
+		DeviceName:   strings.TrimSpace(body.DeviceName),
+		PublicKey:    strings.TrimSpace(body.PublicKey),
+		OS:           strings.TrimSpace(body.OS),
+		AgentVersion: strings.TrimSpace(body.AgentVersion),
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if studentEmail != "" {
+		if st, berr := s.classrooms.BindDeviceIP(r.Context(), studentEmail, "", "", peer.TunnelIP); berr == nil {
+			studentID = st.ID
+			peer.StudentID = studentID
+			peer, _ = s.store.UpsertDevicePeer(r.Context(), peer)
+		}
+	}
+
+	// Best-effort live WireGuard peer registration on the Linux gateway when `wg` is present.
+	if s.agentCfg.WGInterface != "" {
+		if wgBin, err := exec.LookPath("wg"); err == nil {
+			_ = exec.Command(wgBin, "set", s.agentCfg.WGInterface, "peer", peer.PublicKey, "allowed-ips", peer.TunnelIP+"/32").Run()
+		}
+	}
+
+	dnsIP := s.agentCfg.GatewayTunnelIP
+	if dnsIP == "" {
+		dnsIP = "10.100.0.1"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tunnel_ip":          peer.TunnelIP + "/32",
+		"dns_server":         dnsIP,
+		"gateway_public_key": s.agentCfg.GatewayPublicKey,
+		"gateway_endpoint":   s.agentCfg.GatewayEndpoint,
+		"portal_url":         s.authMgr.Config().PublicBaseURL,
+		"ca_cert_pem":        string(s.authority.CertPEM()),
+	})
+}
+
+func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PublicKey    string `json:"public_key"`
+		OS           string `json:"os"`
+		AgentVersion string `json:"agent_version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.PublicKey) == "" {
+		writeErr(w, http.StatusBadRequest, "public_key is required")
+		return
+	}
+	found, err := s.store.TouchDevicePeer(r.Context(), body.PublicKey, body.OS, body.AgentVersion)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, "device not enrolled")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"active":     true,
+		"portal_url": s.authMgr.Config().PublicBaseURL,
+	})
+}
+
+func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	viewer, _ := auth.UserFromContext(r.Context())
+	peers, err := s.store.ListDevicePeersScoped(r.Context(), viewer)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if peers == nil {
+		peers = []store.DevicePeer{}
+	}
+	writeJSON(w, http.StatusOK, peers)
 }
 
 // ---------------------------------------------------------------------------

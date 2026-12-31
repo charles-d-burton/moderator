@@ -138,6 +138,31 @@ func TestRoleBasedAccessControlAdminVsTeacher(t *testing.T) {
 	if p1.Action != policy.ActionAllow || p1.Source != "teacher_override" {
 		t.Fatalf("expected approved URL allowed via teacher_override, got %+v", p1)
 	}
+
+	// Verify standalone endpoint agent enrollment & heartbeat REST contract!
+	dash.SetAgentGatewayConfig(config.AgentGatewayConfig{
+		EnrollToken:      "mdm-secret-token",
+		GatewayPublicKey: "gw-pub-key-b64",
+		GatewayEndpoint:  "gw.school.edu:51820",
+		GatewayTunnelIP:  "10.100.0.1",
+	})
+	enrollBody := `{"enroll_token":"mdm-secret-token","student_email":"alice@school.edu","device_name":"alice-laptop","public_key":"student-wg-pubkey-1","os":"linux","agent_version":"1.0.0"}`
+	eResp, err := http.Post(ts.URL+"/api/agents/enroll", "application/json", strings.NewReader(enrollBody))
+	if err != nil || eResp.StatusCode != http.StatusOK {
+		t.Fatalf("agent enroll failed: err=%v status=%v", err, eResp)
+	}
+	var eOut map[string]string
+	_ = json.NewDecoder(eResp.Body).Decode(&eOut)
+	_ = eResp.Body.Close()
+	if !strings.HasPrefix(eOut["tunnel_ip"], "10.100.") || eOut["gateway_public_key"] != "gw-pub-key-b64" || eOut["ca_cert_pem"] == "" {
+		t.Fatalf("unexpected agent enroll response: %+v", eOut)
+	}
+
+	hbResp, err := http.Post(ts.URL+"/api/agents/heartbeat", "application/json", strings.NewReader(`{"public_key":"student-wg-pubkey-1","os":"linux"}`))
+	if err != nil || hbResp.StatusCode != http.StatusOK {
+		t.Fatalf("agent heartbeat failed: err=%v status=%v", err, hbResp)
+	}
+	_ = hbResp.Body.Close()
 }
 
 func loginClient(t *testing.T, baseURL, email, password string) *http.Client {

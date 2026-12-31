@@ -1,0 +1,17 @@
+[Unit]
+Description=Moderator Endpoint Tunnel Agent (Virtual NIC + WireGuard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/moderator-agentd --config /etc/moderator-agent/agent.yaml
+Restart=always
+RestartSec=3
+RuntimeDirectory=moderator-agent
+StateDirectory=moderator-agent
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

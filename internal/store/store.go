@@ -89,6 +89,19 @@ type Student struct {
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
+type DevicePeer struct {
+	ID           int64     `json:"id"`
+	StudentID    int64     `json:"student_id,omitempty"`
+	StudentEmail string    `json:"student_email"`
+	DeviceName   string    `json:"device_name"`
+	PublicKey    string    `json:"public_key"`
+	TunnelIP     string    `json:"tunnel_ip"`
+	OS           string    `json:"os"`
+	AgentVersion string    `json:"agent_version"`
+	LastSeen     time.Time `json:"last_seen"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
 type Rule struct {
 	ID        int64     `json:"id"`
 	ListType  ListType  `json:"list_type"`
@@ -364,6 +377,20 @@ func (s *Store) migrate() error {
 		key TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS device_peers (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		student_id INTEGER NOT NULL DEFAULT 0,
+		student_email TEXT NOT NULL DEFAULT '',
+		device_name TEXT NOT NULL DEFAULT '',
+		public_key TEXT NOT NULL UNIQUE,
+		tunnel_ip TEXT NOT NULL UNIQUE,
+		os TEXT NOT NULL DEFAULT '',
+		agent_version TEXT NOT NULL DEFAULT '',
+		last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE INDEX IF NOT EXISTS idx_device_peers_student ON device_peers(student_id);
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
@@ -1228,6 +1255,104 @@ func (s *Store) SetSetting(ctx context.Context, key, val string) error {
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value
 	`, key, val)
 	return err
+}
+
+// UpsertDevicePeer registers an endpoint agent's WireGuard public key and allocates
+// a deterministic tunnel IP in 10.100.x.y if not already assigned.
+func (s *Store) UpsertDevicePeer(ctx context.Context, p DevicePeer) (DevicePeer, error) {
+	p.PublicKey = strings.TrimSpace(p.PublicKey)
+	if p.PublicKey == "" {
+		return p, errors.New("public_key is required")
+	}
+	now := time.Now().UTC()
+
+	var existing DevicePeer
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, student_id, student_email, device_name, public_key, tunnel_ip, os, agent_version, last_seen, created_at
+		FROM device_peers WHERE public_key = ?
+	`, p.PublicKey).Scan(&existing.ID, &existing.StudentID, &existing.StudentEmail, &existing.DeviceName, &existing.PublicKey, &existing.TunnelIP, &existing.OS, &existing.AgentVersion, &existing.LastSeen, &existing.CreatedAt)
+	if err == nil {
+		_, err = s.db.ExecContext(ctx, `
+			UPDATE device_peers SET student_id = ?, student_email = ?, device_name = ?, os = ?, agent_version = ?, last_seen = ?
+			WHERE id = ?
+		`, p.StudentID, p.StudentEmail, p.DeviceName, p.OS, p.AgentVersion, now, existing.ID)
+		existing.StudentID = p.StudentID
+		existing.StudentEmail = p.StudentEmail
+		existing.DeviceName = p.DeviceName
+		existing.OS = p.OS
+		existing.AgentVersion = p.AgentVersion
+		existing.LastSeen = now
+		return existing, err
+	}
+
+	if p.TunnelIP == "" {
+		var count int
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_peers`).Scan(&count)
+		hostNum := count + 10
+		octet3 := (hostNum / 250) % 250
+		octet4 := (hostNum % 250) + 2
+		p.TunnelIP = fmt.Sprintf("10.100.%d.%d", octet3, octet4)
+	}
+
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO device_peers (student_id, student_email, device_name, public_key, tunnel_ip, os, agent_version, last_seen, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, p.StudentID, p.StudentEmail, p.DeviceName, p.PublicKey, p.TunnelIP, p.OS, p.AgentVersion, now, now)
+	if err != nil {
+		return p, err
+	}
+	p.ID, _ = res.LastInsertId()
+	p.LastSeen = now
+	p.CreatedAt = now
+	return p, nil
+}
+
+func (s *Store) TouchDevicePeer(ctx context.Context, publicKey, osName, agentVersion string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE device_peers SET last_seen = ?, os = CASE WHEN ? != '' THEN ? ELSE os END,
+		agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END
+		WHERE public_key = ?
+	`, time.Now().UTC(), osName, osName, agentVersion, agentVersion, strings.TrimSpace(publicKey))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) ListDevicePeersScoped(ctx context.Context, viewer User) ([]DevicePeer, error) {
+	var rows *sql.Rows
+	var err error
+	if viewer.Role == RoleAdmin {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, student_id, student_email, device_name, public_key, tunnel_ip, os, agent_version, last_seen, created_at
+			FROM device_peers ORDER BY last_seen DESC
+		`)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT d.id, d.student_id, d.student_email, d.device_name, d.public_key, d.tunnel_ip, d.os, d.agent_version, d.last_seen, d.created_at
+			FROM device_peers d
+			WHERE d.student_id IN (
+				SELECT cs.student_id FROM classroom_students cs
+				JOIN classroom_teachers ct ON ct.classroom_id = cs.classroom_id
+				WHERE ct.user_id = ?
+			)
+			ORDER BY d.last_seen DESC
+		`, viewer.ID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DevicePeer
+	for rows.Next() {
+		var p DevicePeer
+		if err := rows.Scan(&p.ID, &p.StudentID, &p.StudentEmail, &p.DeviceName, &p.PublicKey, &p.TunnelIP, &p.OS, &p.AgentVersion, &p.LastSeen, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) GetStats(ctx context.Context) (Stats, error) {

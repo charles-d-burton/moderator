@@ -21,9 +21,20 @@ type Config struct {
 	Blocklist BlocklistConfig `yaml:"blocklist"`
 	Policy    PolicyConfig    `yaml:"policy"`
 	AI        AIConfig        `yaml:"ai"`
-	Auth      AuthConfig      `yaml:"auth"`
-	Classroom ClassroomConfig `yaml:"classroom"`
-	Dashboard DashboardConfig `yaml:"dashboard"`
+	Auth      AuthConfig         `yaml:"auth"`
+	Classroom ClassroomConfig    `yaml:"classroom"`
+	Agents    AgentGatewayConfig `yaml:"agents"`
+	Dashboard DashboardConfig    `yaml:"dashboard"`
+}
+
+// AgentGatewayConfig configures optional endpoint agent enrollment (Option A:
+// standalone WireGuard/TUN student agents tunneling into this Linux eBPF gateway).
+type AgentGatewayConfig struct {
+	EnrollToken      string `yaml:"enroll_token"`       // MDM enrollment secret (or MODERATOR_ENROLL_TOKEN env)
+	GatewayPublicKey string `yaml:"gateway_public_key"` // WireGuard public key of wg0 on this gateway
+	GatewayEndpoint  string `yaml:"gateway_endpoint"`   // Public host:port of wg0, e.g. gateway.school.edu:51820
+	GatewayTunnelIP  string `yaml:"gateway_tunnel_ip"`  // Default 10.100.0.1 (tunnel DNS & gateway IP)
+	WGInterface      string `yaml:"wg_interface"`       // Default "wg0" (auto-runs `wg set` when available)
 }
 
 type EBPFConfig struct {
@@ -299,6 +310,10 @@ func Default() *Config {
 			GoogleEnabled:        true,
 			GoogleBaseURL:        "https://classroom.googleapis.com",
 			AutoSyncIntervalMins: 60,
+		},
+		Agents: AgentGatewayConfig{
+			GatewayTunnelIP: "10.100.0.1",
+			WGInterface:     "wg0",
 		},
 		Dashboard: DashboardConfig{
 			Enabled:    true,

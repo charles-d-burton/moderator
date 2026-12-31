@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Moderator Status
+Comment=Shows Moderator school web filtering protection status (Ubuntu, GNOME, KDE, COSMIC)
+Exec=/usr/local/bin/moderator-tray
+Icon=security-high
+Terminal=false
+Categories=Network;Security;
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

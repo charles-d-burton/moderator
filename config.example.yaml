@@ -75,3 +75,10 @@ auth:
   #     client_id: "YOUR_OKTA_CLIENT_ID"
   #     admin_groups: ["IT-Admins"]
   #     teacher_groups: ["Faculty"]
+
+# Optional Endpoint Agent Tunneling (Option A: standalone moderator-agentd + moderator-tray)
+# Run `sudo ./deploy/wireguard-gateway-setup.sh` on this gateway to generate gateway_public_key.
+# agents:
+#   enroll_token: "change-me-mdm-secret"   # Or set MODERATOR_ENROLL_TOKEN env var
+#   gateway_public_key: ""                 # Output from deploy/wireguard-gateway-setup.sh
+#   gateway_endpoint: "gateway.yourschool.edu:51820"

@@ -95,10 +95,21 @@ func (c *Config) Resolve() ResolveResult {
 	// 5. Auto-detect AI provider, model, and API key from env / local Ollama.
 	c.resolveAI()
 
-	// 6. Auto-resolve admin password & OIDC client secrets from standard env vars.
+	// 6. Auto-resolve admin password, enrollment token & OIDC client secrets from standard env vars.
 	if v := os.Getenv("MODERATOR_ADMIN_PASSWORD"); v != "" {
 		c.Auth.BootstrapAdmin.Password = v
 		c.Dashboard.Password = v
+	}
+	if c.Agents.EnrollToken == "" {
+		if v := os.Getenv("MODERATOR_ENROLL_TOKEN"); v != "" {
+			c.Agents.EnrollToken = v
+		}
+	}
+	if c.Agents.GatewayTunnelIP == "" {
+		c.Agents.GatewayTunnelIP = "10.100.0.1"
+	}
+	if c.Agents.WGInterface == "" {
+		c.Agents.WGInterface = "wg0"
 	}
 	for i := range c.Auth.OIDCProviders {
 		p := &c.Auth.OIDCProviders[i]
