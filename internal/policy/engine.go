@@ -30,7 +30,7 @@ const (
 // Result describes the policy engine's evaluation for a request.
 type Result struct {
 	Action     Action  `json:"action"`
-	Source     string  `json:"source"` // blacklist, whitelist, cache, teacher_override, ai
+	Source     string  `json:"source"` // blacklist, whitelist, cache, ai_promoted, teacher_override, ai
 	Category   string  `json:"category"`
 	Reason     string  `json:"reason"`
 	Confidence float64 `json:"confidence"`
@@ -40,12 +40,14 @@ type Result struct {
 
 // LiveCounters holds lock-free atomic telemetry updated on every request.
 type LiveCounters struct {
-	Evaluations  atomic.Uint64
-	BlacklistHit atomic.Uint64
-	WhitelistHit atomic.Uint64
-	L1CacheHit   atomic.Uint64
-	AIAllowed    atomic.Uint64
-	AIBlocked    atomic.Uint64
+	Evaluations     atomic.Uint64
+	BlacklistHit    atomic.Uint64
+	WhitelistHit    atomic.Uint64
+	L1CacheHit      atomic.Uint64
+	SavedAICalls    atomic.Uint64
+	DomainsPromoted atomic.Uint64
+	AIAllowed       atomic.Uint64
+	AIBlocked       atomic.Uint64
 }
 
 type cachedVerdict struct {
@@ -65,24 +67,26 @@ type flightDone struct {
 }
 
 // Engine executes the strict evaluation order:
-//   1. Blacklist (Hagezi DNS blocklists + custom school blacklists) -> BLOCK
+//   1. Blacklist (HaGeZi DNS blocklists + custom school blacklists) -> BLOCK
 //   2. Whitelist (school/teacher domain & URL allowlists) -> ALLOW
-//   3. Cached verdicts & teacher overrides (lock-free HashTrieMap L1 -> SQLite L2)
-//   4. Configurable AI agent content inspection -> ALLOW or BLOCK (cached)
+//   3. Remembered verdicts & teacher overrides (lock-free HashTrieMap L1 -> SQLite L2,
+//      checking page-level first then domain-level memory) -> saves AI tokens!
+//   4. Configurable AI agent content inspection -> ALLOW or BLOCK (remembered persistently)
 //
 // Concurrent AI evaluations for the same URL are coalesced via a channel-based
 // CSP coordinator goroutine (zero mutexes anywhere).
 type Engine struct {
-	cfg        config.PolicyConfig
-	aiCfg      config.AIConfig
-	store      *store.Store
-	lists      *blocklist.Manager
-	inspector  *ai.ConfigurableInspector
-	logger     *slog.Logger
-	flightCh   chan flightReq
-	l1Cache    sync.Map // urlKey -> *cachedVerdict (lock-free HashTrieMap in Go 1.24+)
-	l1Size     atomic.Int64
-	Counters   LiveCounters
+	cfg       config.PolicyConfig
+	aiCfg     config.AIConfig
+	store     *store.Store
+	lists     *blocklist.Manager
+	mixedTrie *blocklist.DomainTrie
+	inspector *ai.ConfigurableInspector
+	logger    *slog.Logger
+	flightCh  chan flightReq
+	l1Cache   sync.Map // urlKey -> *cachedVerdict (lock-free HashTrieMap in Go 1.24+)
+	l1Size    atomic.Int64
+	Counters  LiveCounters
 }
 
 func NewEngine(
@@ -96,17 +100,39 @@ func NewEngine(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	mixed := blocklist.NewDomainTrie()
+	for _, d := range cfg.MixedContentDomains {
+		mixed.Insert(d, "mixed")
+	}
 	e := &Engine{
 		cfg:       cfg,
 		aiCfg:     aiCfg,
 		store:     st,
 		lists:     lists,
+		mixedTrie: mixed,
 		inspector: inspector,
 		logger:    logger,
 		flightCh:  make(chan flightReq, 64),
 	}
 	go e.runFlightCoordinator()
 	return e
+}
+
+// WarmCache pre-loads unexpired remembered verdicts from SQLite into the lock-free
+// L1 HashTrieMap on startup so previously allowed sites and pages cost 0 AI tokens
+// immediately after restarts.
+func (e *Engine) WarmCache(ctx context.Context) (int, error) {
+	verdicts, err := e.store.ListActiveVerdicts(ctx, 8192)
+	if err != nil {
+		return 0, err
+	}
+	for _, v := range verdicts {
+		e.putL1(v)
+	}
+	if len(verdicts) > 0 {
+		e.logger.Info("warmed lock-free verdict memory from SQLite", "remembered_verdicts", len(verdicts))
+	}
+	return len(verdicts), nil
 }
 
 // runFlightCoordinator coalesces concurrent AI evaluations for identical URL keys using channels.
@@ -189,6 +215,13 @@ func (e *Engine) lookupVerdict(ctx context.Context, key string) *store.Verdict {
 	return v
 }
 
+// IsMixedContentDomain returns true if domain belongs to a user-generated / mixed
+// platform (YouTube, Reddit, Medium, etc.) that must always stay page-level.
+func (e *Engine) IsMixedContentDomain(domain string) bool {
+	ok, _, _ := e.mixedTrie.Match(domain)
+	return ok
+}
+
 // SeedInitialRules inserts configured initial whitelist, blacklist, and bypass rules into SQLite.
 func (e *Engine) SeedInitialRules(ctx context.Context) error {
 	for _, d := range e.cfg.InitialWhitelist {
@@ -218,7 +251,7 @@ func (e *Engine) SeedInitialRules(ctx context.Context) error {
 	return e.lists.ReloadRules(ctx)
 }
 
-// PreCheck evaluates Stages 1-3 (Blacklist -> Whitelist -> Cached/Teacher Override)
+// PreCheck evaluates Stages 1-3 (Blacklist -> Whitelist -> Remembered Verdicts / Overrides)
 // without fetching page content. If ActionNeedAI is returned, the caller should
 // fetch/inspect the response body and call EvaluateWithAI.
 func (e *Engine) PreCheck(ctx context.Context, domain, rawURL string) Result {
@@ -254,8 +287,9 @@ func (e *Engine) PreCheck(ctx context.Context, domain, rawURL string) Result {
 		}
 	}
 
-	// Stage 3: Cached Verdict / Teacher Override (page-level first, then domain-scoped).
+	// Stage 3a: Exact page-level remembered verdict or teacher override.
 	if v := e.lookupVerdict(ctx, urlKey); v != nil {
+		e.Counters.SavedAICalls.Add(1)
 		src := "cache"
 		if v.Source == "teacher_override" {
 			src = "teacher_override"
@@ -271,8 +305,11 @@ func (e *Engine) PreCheck(ctx context.Context, domain, rawURL string) Result {
 		}
 	}
 
+	// Stage 3b: Domain-level remembered verdict (e.g. AI classified entire news/docs domain,
+	// or auto-promoted after N consistently educational pages on a non-mixed domain).
 	domainKey := "domain:" + domain
 	if v := e.lookupVerdict(ctx, domainKey); v != nil && v.Scope == "domain" {
+		e.Counters.SavedAICalls.Add(1)
 		src := "cache"
 		if v.Source == "teacher_override" {
 			src = "teacher_override"
@@ -288,7 +325,7 @@ func (e *Engine) PreCheck(ctx context.Context, domain, rawURL string) Result {
 		}
 	}
 
-	// Stage 4 required: neither blacklisted, whitelisted, nor cached.
+	// Stage 4 required: neither blacklisted, whitelisted, nor remembered.
 	return Result{
 		Action: ActionNeedAI,
 		URLKey: urlKey,
@@ -346,23 +383,31 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 		e.Counters.AIBlocked.Add(1)
 	}
 
+	mixed := e.IsMixedContentDomain(domain)
+	scope := dec.Scope
+	// Mixed platforms (YouTube, Reddit, Medium, etc.) NEVER remember domain-wide verdicts.
+	if mixed || scope != "domain" {
+		scope = "page"
+	}
+
 	ttl := e.cfg.DefaultCacheDuration()
 	if action == ActionBlock {
 		ttl = e.cfg.BlockedCacheDuration()
+	} else if scope == "domain" {
+		ttl = e.cfg.DomainCacheDuration()
 	}
 	if dec.SuggestedTTLSeconds > 60 {
 		suggested := time.Duration(dec.SuggestedTTLSeconds) * time.Second
-		if suggested < ttl {
+		if suggested > ttl && action == ActionAllow {
+			// Keep at least configured memory duration for allowed content so tokens aren't wasted.
+		} else if action == ActionBlock && suggested < ttl {
 			ttl = suggested
 		}
 	}
 
 	saveKey := urlKey
-	scope := dec.Scope
 	if scope == "domain" {
 		saveKey = "domain:" + domain
-	} else {
-		scope = "page"
 	}
 
 	verdict := store.Verdict{
@@ -378,6 +423,40 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 	}
 	_ = e.store.SaveVerdict(ctx, verdict)
 	e.putL1(verdict)
+
+	// Token-saving smart domain auto-promotion:
+	// On non-mixed domains, once N distinct pages have been allowed with 0 blocked pages,
+	// remember the entire domain so future pages across the school cost 0 AI tokens!
+	if action == ActionAllow && scope == "page" && !mixed && e.cfg.DomainPromoteThreshold > 0 {
+		if allowedCnt, blockedCnt, err := e.store.DomainVerdictCounts(ctx, domain); err == nil &&
+			allowedCnt >= e.cfg.DomainPromoteThreshold && blockedCnt == 0 {
+			domKey := "domain:" + domain
+			domVerdict := store.Verdict{
+				URLKey:     domKey,
+				Domain:     domain,
+				Action:     string(ActionAllow),
+				Source:     "ai_promoted",
+				Category:   dec.Category,
+				Confidence: dec.Confidence,
+				Reason:     fmt.Sprintf("Auto-remembered domain after %d consistently approved pages (%s)", allowedCnt, dec.Category),
+				Scope:      "domain",
+				ExpiresAt:  time.Now().UTC().Add(e.cfg.DomainCacheDuration()),
+			}
+			_ = e.store.SaveVerdict(ctx, domVerdict)
+			e.putL1(domVerdict)
+			e.Counters.DomainsPromoted.Add(1)
+			e.logger.Info("auto-remembered domain to save AI tokens", "domain", domain, "approved_pages", allowedCnt, "category", dec.Category)
+		}
+	}
+
+	// Safety guardrail: if any page on a domain is blocked, revoke any prior ai_promoted domain memory.
+	if action == ActionBlock && !mixed {
+		domKey := "domain:" + domain
+		if existing := e.lookupVerdict(ctx, domKey); existing != nil && existing.Source == "ai_promoted" {
+			_ = e.store.DeleteVerdict(ctx, domKey)
+			e.InvalidateCache(domKey)
+		}
+	}
 
 	return Result{
 		Action:     action,

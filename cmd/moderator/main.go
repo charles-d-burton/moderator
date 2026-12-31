@@ -120,10 +120,13 @@ func main() {
 	}
 	logger.Info("AI inspector ready", "provider", inspector.Name(), "grade_level", cfg.AI.GradeLevel)
 
-	// 7. Initialize Policy Engine & seed default school rules
+	// 7. Initialize Policy Engine, seed default school rules, & pre-warm verdict memory
 	engine := policy.NewEngine(cfg.Policy, cfg.AI, st, lists, inspector, logger)
 	if err := engine.SeedInitialRules(ctx); err != nil {
 		logger.Warn("failed seeding initial rules", "err", err)
+	}
+	if _, err := engine.WarmCache(ctx); err != nil {
+		logger.Warn("failed warming verdict cache", "err", err)
 	}
 
 	// 8. Start eBPF Fast-Path Controller (XDP + TC + optional QUIC blocking)

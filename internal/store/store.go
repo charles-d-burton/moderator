@@ -908,6 +908,46 @@ func (s *Store) DeleteVerdict(ctx context.Context, urlKey string) error {
 	return err
 }
 
+// ListActiveVerdicts loads unexpired verdicts up to limit to pre-warm the lock-free L1 cache on startup.
+func (s *Store) ListActiveVerdicts(ctx context.Context, limit int) ([]Verdict, error) {
+	if limit <= 0 || limit > 16384 {
+		limit = 4096
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT url_key, domain, action, source, category, confidence, reason, scope, expires_at, created_at, updated_at
+		FROM verdicts
+		WHERE expires_at > ?
+		ORDER BY updated_at DESC
+		LIMIT ?
+	`, time.Now().UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Verdict
+	for rows.Next() {
+		var v Verdict
+		if err := rows.Scan(&v.URLKey, &v.Domain, &v.Action, &v.Source, &v.Category, &v.Confidence, &v.Reason, &v.Scope, &v.ExpiresAt, &v.CreatedAt, &v.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// DomainVerdictCounts returns (allowedPageCount, blockedPageCount) among active
+// page-level verdicts for domain, used to safely auto-promote consistently educational domains.
+func (s *Store) DomainVerdictCounts(ctx context.Context, domain string) (allowed int, blocked int, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN action = 'allow' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN action = 'block' THEN 1 ELSE 0 END), 0)
+		FROM verdicts
+		WHERE domain = ? AND scope = 'page' AND expires_at > ?
+	`, strings.TrimSpace(strings.ToLower(domain)), time.Now().UTC()).Scan(&allowed, &blocked)
+	return allowed, blocked, err
+}
+
 func (s *Store) LogAudit(ctx context.Context, e AuditEntry) error {
 	if e.Timestamp.IsZero() {
 		e.Timestamp = time.Now().UTC()

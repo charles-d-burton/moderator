@@ -35,6 +35,8 @@ proxy:
   block_page_review_url: "http://localhost:9090"
   strict_upstream_tls: true          # Verify far-end TLS 1.3 certs strictly before mirroring SANs/validity
   strip_alt_svc: true                # Strip Alt-Svc HTTP/3 upgrade headers so browsers stay on inspected TLS 1.3
+  inspect_interstitial_enabled: true # Show students a calm auto-refreshing "Checking page..." screen while AI evaluates
+  inspect_interstitial_delay_ms: 350 # Grace period before showing the interstitial (fast verdicts skip it cleanly)
 
 # Dynamic Root CA used for TLS 1.3 inspection (install moderator-ca.crt on Windows/macOS/Linux/ChromeOS)
 ca:
@@ -52,12 +54,31 @@ blocklist:
   cache_dir: ./data/blocklists
   feeds: []                  # Optional extra custom feeds (name, category, description, url, format, enabled)
 
-# Evaluation order: 1) Blacklist -> 2) Whitelist -> 3) Cached/Teacher Override -> 4) AI Agent
+# Evaluation order: 1) Blacklist -> 2) Whitelist -> 3) Remembered Verdicts/Overrides -> 4) AI Agent
 policy:
-  default_cache_ttl: "24h"
+  default_cache_ttl: "168h"          # Remember allowed pages for 7 days (0 tokens on repeat visits!)
+  domain_cache_ttl: "336h"           # Remember trusted informational/news domains for 14 days
   blocked_cache_ttl: "6h"
   fail_closed: true
   min_confidence_to_allow: 0.65
+  domain_promote_threshold: 3        # Auto-remember a non-mixed domain after 3 allowed pages with 0 blocks
+  # Platforms below NEVER auto-promote to whole-domain (always evaluated per specific video/post/page,
+  # while still remembering each approved video/post so 30 students watching the same video = 1 AI call)
+  mixed_content_domains:
+    - youtube.com
+    - youtu.be
+    - reddit.com
+    - vimeo.com
+    - medium.com
+    - substack.com
+    - twitch.tv
+    - tiktok.com
+    - instagram.com
+    - x.com
+    - twitter.com
+    - facebook.com
+    - quora.com
+    - discord.com
   initial_whitelist:
     - wikipedia.org
     - wikimedia.org

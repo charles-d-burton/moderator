@@ -29,6 +29,26 @@ import (
 // to a known student (studentID, studentEmail) for teacher-scoped audit visibility.
 type StudentResolver func(clientIP string, r *http.Request) (int64, string)
 
+type bgInspectOutcome struct {
+	res      policy.Result
+	redirect *http.Response // non-nil if upstream returned 3xx redirect
+	status   int
+	headers  http.Header
+	body     []byte
+	err      error
+}
+
+type bgInspectReq struct {
+	key    string
+	runFn  func() bgInspectOutcome
+	respCh chan bgInspectOutcome
+}
+
+type bgInspectDone struct {
+	key     string
+	outcome bgInspectOutcome
+}
+
 // Server is Moderator's HTTP/HTTPS TLS 1.3-capable intercepting proxy supporting
 // both explicit CONNECT proxy mode and Linux TPROXY transparent gateway mode.
 // It strictly validates far-end TLS certificates before minting mirrored leaf
@@ -43,6 +63,7 @@ type Server struct {
 	logger          *slog.Logger
 	activeConn      atomic.Int64
 	studentResolver atomic.Pointer[StudentResolver]
+	bgInspectCh     chan bgInspectReq
 
 	explicitSrv *http.Server
 	tproxyHTTP  net.Listener
@@ -83,14 +104,48 @@ func NewServer(
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 	}
-	return &Server{
-		cfg:       cfg,
-		aiCfg:     aiCfg,
-		authority: authority,
-		lists:     lists,
-		engine:    engine,
-		transport: tr,
-		logger:    logger,
+	s := &Server{
+		cfg:         cfg,
+		aiCfg:       aiCfg,
+		authority:   authority,
+		lists:       lists,
+		engine:      engine,
+		transport:   tr,
+		logger:      logger,
+		bgInspectCh: make(chan bgInspectReq, 64),
+	}
+	go s.runBgInspectCoordinator()
+	return s
+}
+
+// runBgInspectCoordinator coalesces asynchronous browser page inspections using
+// channels (zero mutexes) so auto-refreshes from the "Inspecting page..." interstitial
+// never trigger duplicate upstream fetches or duplicate LLM token charges.
+func (s *Server) runBgInspectCoordinator() {
+	waiters := make(map[string][]chan bgInspectOutcome)
+	doneCh := make(chan bgInspectDone, 64)
+
+	for {
+		select {
+		case req := <-s.bgInspectCh:
+			list, active := waiters[req.key]
+			waiters[req.key] = append(list, req.respCh)
+			if !active {
+				key := req.key
+				fn := req.runFn
+				go func() {
+					doneCh <- bgInspectDone{key: key, outcome: fn()}
+				}()
+			}
+		case done := <-doneCh:
+			for _, ch := range waiters[done.key] {
+				select {
+				case ch <- done.outcome:
+				default:
+				}
+			}
+			delete(waiters, done.key)
+		}
 	}
 }
 
@@ -392,6 +447,14 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	}
 
 	// Stage 4: Fetch upstream response and inspect page content with the AI agent.
+	// For interactive browser HTML navigations, run asynchronously with a brief grace
+	// window so slow AI calls show a calm "Checking this page..." interstitial instead
+	// of leaving the student staring at a hung blank tab.
+	if s.cfg.InspectInterstitialEnabled && isBrowserHTMLNavigation(r) {
+		s.handleAsyncBrowserInspection(w, r, scheme, hostHeader, domain, fullURL, pre.URLKey, clientIP, studentID, studentEmail, start)
+		return
+	}
+
 	outReq, err := s.cloneUpstreamRequest(r, scheme, hostHeader, true)
 	if err != nil {
 		http.Error(w, "Bad gateway request", http.StatusBadGateway)
@@ -554,6 +617,146 @@ func (s *Server) copyResponseHeaders(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
+}
+
+func (s *Server) handleAsyncBrowserInspection(
+	w http.ResponseWriter,
+	r *http.Request,
+	scheme, hostHeader, domain, fullURL, urlKey, clientIP string,
+	studentID int64,
+	studentEmail string,
+	start time.Time,
+) {
+	// Clone request headers with background context so upstream fetch + AI completes
+	// even after we send the "Inspecting page..." interstitial to the browser.
+	bgHeaders := r.Header.Clone()
+	removeHopByHopHeaders(bgHeaders)
+	bgHeaders.Set("Accept-Encoding", "gzip, identity")
+	method := r.Method
+
+	respCh := make(chan bgInspectOutcome, 1)
+	s.bgInspectCh <- bgInspectReq{
+		key: urlKey,
+		runFn: func() bgInspectOutcome {
+			timeout := time.Duration(s.cfg.UpstreamTimeoutSecs+s.aiCfg.TimeoutSecs+10) * time.Second
+			if timeout < 25*time.Second {
+				timeout = 25 * time.Second
+			}
+			bgCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+
+			outReq, err := http.NewRequestWithContext(bgCtx, method, fullURL, nil)
+			if err != nil {
+				return bgInspectOutcome{err: err}
+			}
+			outReq.Header = bgHeaders
+			outReq.Host = hostHeader
+
+			resp, err := s.transport.RoundTrip(outReq)
+			if err != nil {
+				return bgInspectOutcome{err: err}
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
+				return bgInspectOutcome{
+					status:  resp.StatusCode,
+					headers: resp.Header.Clone(),
+					res:     policy.Result{Action: policy.ActionAllow, Source: "redirect"},
+				}
+			}
+
+			maxInspect := s.cfg.MaxInspectBodyBytes
+			if maxInspect <= 0 {
+				maxInspect = 512 * 1024
+			}
+			bufBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInspect))
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return bgInspectOutcome{err: readErr}
+			}
+
+			inspectBody := bufBytes
+			if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+				if gz, gerr := gzip.NewReader(bytes.NewReader(bufBytes)); gerr == nil {
+					if decoded, derr := io.ReadAll(io.LimitReader(gz, maxInspect)); derr == nil {
+						inspectBody = decoded
+					}
+					_ = gz.Close()
+				}
+			}
+
+			ct := resp.Header.Get("Content-Type")
+			snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.aiCfg.MaxContentChars)
+			res := s.engine.EvaluateWithAI(bgCtx, snap)
+			s.engine.RecordAuditForStudent(bgCtx, clientIP, studentID, studentEmail, method, domain, fullURL, res, time.Since(start))
+
+			return bgInspectOutcome{
+				res:     res,
+				status:  resp.StatusCode,
+				headers: resp.Header.Clone(),
+				body:    bufBytes,
+			}
+		},
+		respCh: respCh,
+	}
+
+	delay := time.Duration(s.cfg.InspectInterstitialDelayMs) * time.Millisecond
+	if delay < 0 {
+		delay = 350 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case out := <-respCh:
+		if out.err != nil {
+			http.Error(w, "Upstream unreachable: "+out.err.Error(), http.StatusBadGateway)
+			return
+		}
+		if out.res.Action != policy.ActionAllow {
+			s.writeBlockResponse(w, fullURL, domain, out.res)
+			return
+		}
+		s.copyResponseHeaders(w.Header(), out.headers)
+		if out.res.Source != "redirect" {
+			w.Header().Set("X-Moderator-Verdict", "allow")
+			w.Header().Set("X-Moderator-Category", out.res.Category)
+		}
+		w.WriteHeader(out.status)
+		if len(out.body) > 0 {
+			_, _ = w.Write(out.body)
+		}
+	case <-timer.C:
+		// AI is still evaluating — show the student a clear, auto-refreshing "Checking page..." page.
+		s.writeInspectingResponse(w, fullURL, domain)
+	case <-r.Context().Done():
+		return
+	}
+}
+
+func (s *Server) writeInspectingResponse(w http.ResponseWriter, rawURL, domain string) {
+	body := RenderInspectingPage(rawURL, domain)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Retry-After", "2")
+	w.Header().Set("X-Moderator-Status", "inspecting")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func isBrowserHTMLNavigation(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	if !strings.Contains(accept, "text/html") {
+		return false
+	}
+	dest := strings.ToLower(r.Header.Get("Sec-Fetch-Dest"))
+	if dest != "" && dest != "document" {
+		return false
+	}
+	return true
 }
 
 func (s *Server) writeBlockResponse(w http.ResponseWriter, rawURL, domain string, res policy.Result) {

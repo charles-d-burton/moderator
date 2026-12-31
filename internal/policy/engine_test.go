@@ -110,3 +110,86 @@ func TestStrictEvaluationOrderAndSingleflight(t *testing.T) {
 		t.Errorf("expected L1 HashTrieMap cache hit counter > 0")
 	}
 }
+
+func TestPersistentMemoryWarmupDomainAutoPromotionAndMixedGuardrail(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	var aiCalls atomic.Int32
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]string{
+				"content": `{"allow":true,"category":"academic","confidence":0.95,"reason":"Educational article","scope":"page","suggested_ttl_seconds":3600}`,
+			},
+		})
+	}))
+	defer mockAI.Close()
+
+	lists := blocklist.NewManager(config.BlocklistConfig{}, st, nil)
+	aiCfg := config.AIConfig{Provider: "ollama", Model: "test", Endpoint: mockAI.URL}
+	ins, _ := ai.NewConfigurableInspector(aiCfg)
+	pCfg := config.Default().Policy
+	pCfg.DomainPromoteThreshold = 3
+	eng := NewEngine(pCfg, aiCfg, st, lists, ins, nil)
+
+	// 1. Evaluate 3 distinct pages on a regular informational domain -> auto-promotes domain!
+	for _, path := range []string{"/article-1", "/article-2", "/article-3"} {
+		res := eng.EvaluateWithAI(ctx, ai.PageSnapshot{
+			URL:    "https://sciencenews.example" + path,
+			Domain: "sciencenews.example",
+			Title:  "Science Article",
+		})
+		if res.Action != ActionAllow {
+			t.Fatalf("expected allow for %s, got %+v", path, res)
+		}
+	}
+	if eng.Counters.DomainsPromoted.Load() != 1 {
+		t.Fatalf("expected sciencenews.example auto-promoted after 3 allowed pages, got %d", eng.Counters.DomainsPromoted.Load())
+	}
+
+	// Page #4 on sciencenews.example MUST be remembered with 0 AI calls!
+	callsBefore := aiCalls.Load()
+	p4 := eng.PreCheck(ctx, "sciencenews.example", "https://sciencenews.example/article-4")
+	if p4.Action != ActionAllow || p4.Source != "cache" {
+		t.Fatalf("expected auto-promoted domain memory for /article-4, got %+v", p4)
+	}
+	if aiCalls.Load() != callsBefore {
+		t.Fatalf("expected 0 extra AI calls for auto-promoted domain")
+	}
+
+	// 2. Simulate process restart with a fresh Engine -> WarmCache restores memory from SQLite!
+	eng2 := NewEngine(pCfg, aiCfg, st, lists, ins, nil)
+	warmed, err := eng2.WarmCache(ctx)
+	if err != nil || warmed < 4 {
+		t.Fatalf("expected WarmCache to load remembered verdicts, got count=%d err=%v", warmed, err)
+	}
+	p5 := eng2.PreCheck(ctx, "sciencenews.example", "https://sciencenews.example/article-5")
+	if p5.Action != ActionAllow || p5.Source != "cache" {
+		t.Fatalf("expected /article-5 remembered immediately after restart, got %+v", p5)
+	}
+
+	// 3. Mixed-content platform (youtube.com) NEVER auto-promotes to whole-domain!
+	for _, vid := range []string{"vid1", "vid2", "vid3"} {
+		_ = eng2.EvaluateWithAI(ctx, ai.PageSnapshot{
+			URL:    "https://www.youtube.com/watch?v=" + vid,
+			Domain: "www.youtube.com",
+			Title:  "Physics Lecture",
+		})
+	}
+	// Revisiting vid1 costs 0 AI calls (remembered per-video).
+	v1 := eng2.PreCheck(ctx, "www.youtube.com", "https://www.youtube.com/watch?v=vid1")
+	if v1.Action != ActionAllow || v1.Source != "cache" {
+		t.Fatalf("expected previously approved YouTube video remembered, got %+v", v1)
+	}
+	// Brand-new vid4 MUST still require AI inspection!
+	v4 := eng2.PreCheck(ctx, "www.youtube.com", "https://www.youtube.com/watch?v=vid4")
+	if v4.Action != ActionNeedAI {
+		t.Fatalf("expected mixed platform youtube.com NOT to auto-promote new videos, got %+v", v4)
+	}
+}

@@ -394,7 +394,7 @@ async function loadOverview() {
     ["AI Allowed / Blocked", `${st.ai_allowed} / ${st.ai_blocked}`, `${d.ai_inspector} (${d.ai_grade_level})`],
     ["Classrooms & Students", `${st.classroom_count} / ${st.student_count}`, CURRENT_USER.role === "admin" ? "District-wide" : "Assigned to you"],
     ["Pending Reviews", st.pending_reviews, `${st.whitelist_rules} whitelist rules`],
-    ["Cache Hits (L1/L2)", st.cache_hits, `L1 HashTrieMap: ${d.live_counters.l1_cache_hit}`]
+    ["AI Calls Saved", d.live_counters.saved_ai_calls + st.cache_hits, `${st.cached_verdicts} remembered (${d.live_counters.domains_promoted} auto-promoted domains)`]
   ];
   document.getElementById("statGrid").innerHTML = cards.map(([l,v,s]) =>
     `<div class="stat"><label>${esc(l)}</label><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`

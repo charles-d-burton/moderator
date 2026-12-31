@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/charles-d-burton/moderator/internal/ai"
 	"github.com/charles-d-burton/moderator/internal/blocklist"
@@ -161,5 +164,86 @@ func TestEndToEndTLS13MITMCertMirroringAndPageLevelAllowance(t *testing.T) {
 	// Test D: HaGeZi blacklisted domain -> rejected at CONNECT stage before upstream dial!
 	if _, err := studentClient.Get("https://blocked-by-hagezi.example/page"); err == nil {
 		t.Fatalf("expected error connecting to blacklisted domain")
+	}
+}
+
+func TestStudentInspectingInterstitialAndSingleTokenCoalescing(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<!doctype html><html><head><title>Solar System Astronomy</title></head><body><h1>Planets</h1><p>Educational astronomy reference.</p></body></html>`)
+	}))
+	defer origin.Close()
+
+	var aiCalls atomic.Int32
+	slowAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aiCalls.Add(1)
+		time.Sleep(250 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]string{
+				"content": `{"allow":true,"category":"academic","confidence":0.96,"reason":"Astronomy study page","scope":"page","suggested_ttl_seconds":3600}`,
+			},
+		})
+	}))
+	defer slowAI.Close()
+
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	auth, _ := ca.LoadOrCreate(config.CAConfig{})
+	lists := blocklist.NewManager(config.BlocklistConfig{}, st, nil)
+	aiCfg := config.AIConfig{Provider: "ollama", Model: "slow-llama", Endpoint: slowAI.URL, TimeoutSecs: 5}
+	ins, _ := ai.NewConfigurableInspector(aiCfg)
+	eng := policy.NewEngine(config.Default().Policy, aiCfg, st, lists, ins, nil)
+
+	proxyCfg := config.Default().Proxy
+	proxyCfg.ExplicitAddr = ""
+	proxyCfg.InspectInterstitialEnabled = true
+	proxyCfg.InspectInterstitialDelayMs = 40
+	proxySrv := NewServer(proxyCfg, aiCfg, auth, lists, eng, nil)
+	proxyHTTP := httptest.NewServer(proxySrv)
+	defer proxyHTTP.Close()
+
+	proxyURL, _ := url.Parse(proxyHTTP.URL)
+	browser := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	// Request 1: Browser navigation (Accept: text/html) -> AI takes 250ms (> 40ms grace),
+	// so student immediately sees the "Checking this page for class safety" interstitial!
+	req1, _ := http.NewRequest(http.MethodGet, origin.URL+"/astronomy", nil)
+	req1.Header.Set("Accept", "text/html,application/xhtml+xml")
+	resp1, err := browser.Do(req1)
+	if err != nil {
+		t.Fatalf("req1 failed: %v", err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.Header.Get("X-Moderator-Status") != "inspecting" || !strings.Contains(string(b1), "Checking this page for class safety") {
+		t.Fatalf("expected student inspecting interstitial, got status=%q body=%s", resp1.Header.Get("X-Moderator-Status"), string(b1))
+	}
+
+	// Request 2: Student refreshes while AI is still running -> joins same job (no duplicate AI call!).
+	req2, _ := http.NewRequest(http.MethodGet, origin.URL+"/astronomy", nil)
+	req2.Header.Set("Accept", "text/html")
+	resp2, err := browser.Do(req2)
+	if err != nil {
+		t.Fatalf("req2 failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+
+	// Wait for background AI inspection to finish, then browser auto-refreshes -> gets real page from cache!
+	time.Sleep(300 * time.Millisecond)
+	req3, _ := http.NewRequest(http.MethodGet, origin.URL+"/astronomy", nil)
+	req3.Header.Set("Accept", "text/html")
+	resp3, err := browser.Do(req3)
+	if err != nil {
+		t.Fatalf("req3 failed: %v", err)
+	}
+	b3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || !strings.Contains(string(b3), "Educational astronomy reference") {
+		t.Fatalf("expected real page after inspection completed, got %d: %s", resp3.StatusCode, string(b3))
+	}
+	if calls := aiCalls.Load(); calls != 1 {
+		t.Fatalf("expected exactly 1 AI call across interstitial + refreshes + cache hit, got %d", calls)
 	}
 }

@@ -50,8 +50,10 @@ type ProxyConfig struct {
 	UpstreamTimeoutSecs   int    `yaml:"upstream_timeout_secs"`    // Timeout for upstream origin requests
 	AllowSubresFromParent bool   `yaml:"allow_subres_from_parent"` // Allow non-blacklisted subresources (CSS/JS/img) when Referer page is allowed
 	BlockPageReviewURL    string `yaml:"block_page_review_url"`    // Base URL of dashboard for review submissions
-	StrictUpstreamTLS     bool   `yaml:"strict_upstream_tls"`      // Verify far-end TLS certs strictly before minting leaf certs (default true)
-	StripAltSvc           bool   `yaml:"strip_alt_svc"`            // Strip Alt-Svc headers so browsers stay on inspected TLS 1.3 TCP
+	StrictUpstreamTLS          bool   `yaml:"strict_upstream_tls"`          // Verify far-end TLS certs strictly before minting leaf certs (default true)
+	StripAltSvc                bool   `yaml:"strip_alt_svc"`                // Strip Alt-Svc headers so browsers stay on inspected TLS 1.3 TCP
+	InspectInterstitialEnabled bool   `yaml:"inspect_interstitial_enabled"` // Show student an auto-refreshing "Inspecting page..." indicator while AI runs
+	InspectInterstitialDelayMs int    `yaml:"inspect_interstitial_delay_ms"` // Grace wait before showing interstitial (default 350ms)
 }
 
 type CAConfig struct {
@@ -79,13 +81,16 @@ type BlocklistFeed struct {
 }
 
 type PolicyConfig struct {
-	DefaultCacheTTL      string   `yaml:"default_cache_ttl"`       // e.g. "24h"
-	BlockedCacheTTL      string   `yaml:"blocked_cache_ttl"`       // e.g. "6h"
-	FailClosed           bool     `yaml:"fail_closed"`             // If AI inspection fails, block (true) or allow (false)
-	MinConfidenceToAllow float64  `yaml:"min_confidence_to_allow"` // Minimum AI confidence [0..1] to allow a page
-	InitialWhitelist     []string `yaml:"initial_whitelist"`       // Seeded into DB on first run
-	InitialBlacklist     []string `yaml:"initial_blacklist"`       // Seeded into DB on first run
-	InitialBypassDomains []string `yaml:"initial_bypass_domains"`  // Domains that bypass MITM TLS (e.g., OCSP, school SSO/MDM)
+	DefaultCacheTTL        string   `yaml:"default_cache_ttl"`        // Page-level allowed verdict memory (default "168h" / 7 days)
+	DomainCacheTTL         string   `yaml:"domain_cache_ttl"`         // Domain-level remembered verdict TTL (default "336h" / 14 days)
+	BlockedCacheTTL        string   `yaml:"blocked_cache_ttl"`        // Blocked verdict cache TTL (default "6h")
+	FailClosed             bool     `yaml:"fail_closed"`              // If AI inspection fails, block (true) or allow (false)
+	MinConfidenceToAllow   float64  `yaml:"min_confidence_to_allow"`  // Minimum AI confidence [0..1] to allow a page
+	DomainPromoteThreshold int      `yaml:"domain_promote_threshold"` // Auto-remember a non-mixed domain after N allowed pages with 0 blocks (default 3, 0 disables)
+	MixedContentDomains    []string `yaml:"mixed_content_domains"`    // Platforms that ALWAYS stay page-level (never auto-promoted to whole-domain)
+	InitialWhitelist       []string `yaml:"initial_whitelist"`        // Seeded into DB on first run
+	InitialBlacklist       []string `yaml:"initial_blacklist"`        // Seeded into DB on first run
+	InitialBypassDomains   []string `yaml:"initial_bypass_domains"`   // Domains that bypass MITM TLS (e.g., OCSP, school SSO/MDM)
 }
 
 type AIConfig struct {
@@ -181,8 +186,10 @@ func Default() *Config {
 			UpstreamTimeoutSecs:   20,
 			AllowSubresFromParent: true,
 			BlockPageReviewURL:    "http://localhost:9090",
-			StrictUpstreamTLS:     true,
-			StripAltSvc:           true,
+			StrictUpstreamTLS:          true,
+			StripAltSvc:                true,
+			InspectInterstitialEnabled: true,
+			InspectInterstitialDelayMs: 350,
 		},
 		CA: CAConfig{
 			CertPath:     "./data/ca/moderator-ca.crt",
@@ -198,10 +205,35 @@ func Default() *Config {
 			Feeds:        nil, // Populated from built-in selectable HaGeZi category catalog
 		},
 		Policy: PolicyConfig{
-			DefaultCacheTTL:      "24h",
-			BlockedCacheTTL:      "6h",
-			FailClosed:           true,
-			MinConfidenceToAllow: 0.65,
+			DefaultCacheTTL:        "168h",
+			DomainCacheTTL:         "336h",
+			BlockedCacheTTL:        "6h",
+			FailClosed:             true,
+			MinConfidenceToAllow:   0.65,
+			DomainPromoteThreshold: 3,
+			MixedContentDomains: []string{
+				"youtube.com",
+				"youtu.be",
+				"reddit.com",
+				"vimeo.com",
+				"dailymotion.com",
+				"twitch.tv",
+				"tiktok.com",
+				"instagram.com",
+				"x.com",
+				"twitter.com",
+				"facebook.com",
+				"medium.com",
+				"substack.com",
+				"quora.com",
+				"pinterest.com",
+				"tumblr.com",
+				"discord.com",
+				"sites.google.com",
+				"blogspot.com",
+				"wordpress.com",
+				"github.io",
+			},
 			InitialWhitelist: []string{
 				"wikipedia.org",
 				"wikimedia.org",
@@ -320,7 +352,15 @@ func applyEnv(cfg *Config) {
 func (c *PolicyConfig) DefaultCacheDuration() time.Duration {
 	d, err := time.ParseDuration(c.DefaultCacheTTL)
 	if err != nil || d <= 0 {
-		return 24 * time.Hour
+		return 168 * time.Hour
+	}
+	return d
+}
+
+func (c *PolicyConfig) DomainCacheDuration() time.Duration {
+	d, err := time.ParseDuration(c.DomainCacheTTL)
+	if err != nil || d <= 0 {
+		return 336 * time.Hour
 	}
 	return d
 }

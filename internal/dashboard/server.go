@@ -306,12 +306,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ebpf":               ebpfStats,
 		"active_connections": activeConns,
 		"live_counters": map[string]uint64{
-			"evaluations":   s.engine.Counters.Evaluations.Load(),
-			"blacklist_hit": s.engine.Counters.BlacklistHit.Load(),
-			"whitelist_hit": s.engine.Counters.WhitelistHit.Load(),
-			"l1_cache_hit":  s.engine.Counters.L1CacheHit.Load(),
-			"ai_allowed":    s.engine.Counters.AIAllowed.Load(),
-			"ai_blocked":    s.engine.Counters.AIBlocked.Load(),
+			"evaluations":      s.engine.Counters.Evaluations.Load(),
+			"blacklist_hit":    s.engine.Counters.BlacklistHit.Load(),
+			"whitelist_hit":    s.engine.Counters.WhitelistHit.Load(),
+			"l1_cache_hit":     s.engine.Counters.L1CacheHit.Load(),
+			"saved_ai_calls":   s.engine.Counters.SavedAICalls.Load(),
+			"domains_promoted": s.engine.Counters.DomainsPromoted.Load(),
+			"ai_allowed":       s.engine.Counters.AIAllowed.Load(),
+			"ai_blocked":       s.engine.Counters.AIBlocked.Load(),
 		},
 	})
 }
