@@ -4,6 +4,7 @@
 //   2. TC ingress:
 //      - Drops blacklisted IPs
 //      - Passes whitelisted TLS-bypass IPs untouched (no MITM)
+//      - Optionally drops UDP/443 QUIC so browsers cleanly negotiate TLS 1.3 over TCP/443
 //      - Marks uncategorized HTTP (80) & HTTPS (443) flows with fwmark
 //        so Linux policy routing delivers them to the Go TPROXY socket.
 //      - Emits ring-buffer telemetry events to the Go control plane.
@@ -12,6 +13,7 @@
 #include <linux/if_ether.h>
 #include <linux/ip.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/in.h>
 #include <linux/pkt_cls.h>
 #include <bpf/bpf_helpers.h>
@@ -23,12 +25,14 @@
 #define STAT_TC_DROPPED      3
 #define STAT_TC_BYPASSED     4
 #define STAT_TC_REDIRECTED   5
+#define STAT_TC_QUIC_DROPPED 6
 #define STAT_MAX             8
 
 #define EVENT_XDP_DROP       1
 #define EVENT_TC_DROP        2
 #define EVENT_TC_BYPASS      3
 #define EVENT_TC_REDIRECT    4
+#define EVENT_TC_QUIC_DROP   5
 
 struct moderator_config {
 	__u32 proxy_mark;
@@ -36,6 +40,8 @@ struct moderator_config {
 	__u16 https_port;
 	__u32 enable_redirect;
 	__u32 emit_events;
+	__u32 block_quic;
+	__u32 pad;
 };
 
 struct flow_event {
@@ -48,7 +54,6 @@ struct flow_event {
 	__u16 pad;
 };
 
-// IPv4 addresses (network byte order) -> expiry timestamp in ns (0 = permanent)
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 131072);
@@ -56,7 +61,6 @@ struct {
 	__type(value, __u64);
 } blocked_ips SEC(".maps");
 
-// IPv4 addresses (network byte order) -> expiry timestamp in ns (0 = permanent)
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 65536);
@@ -64,7 +68,6 @@ struct {
 	__type(value, __u64);
 } bypass_ips SEC(".maps");
 
-// Single-element runtime configuration map
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
@@ -72,7 +75,6 @@ struct {
 	__type(value, struct moderator_config);
 } config_map SEC(".maps");
 
-// Per-CPU packet statistics
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, STAT_MAX);
@@ -80,7 +82,6 @@ struct {
 	__type(value, __u64);
 } stats_map SEC(".maps");
 
-// Ring buffer for kernel -> userspace telemetry
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 256 * 1024);
@@ -192,12 +193,27 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 		return TC_ACT_SHOT;
 	}
 
-	if (ip->protocol != IPPROTO_TCP) {
+	__u32 ip_hdr_len = (__u32)ip->ihl * 4;
+	if (ip_hdr_len < sizeof(struct iphdr) || ip_hdr_len > 60) {
 		return TC_ACT_OK;
 	}
 
-	__u32 ip_hdr_len = (__u32)ip->ihl * 4;
-	if (ip_hdr_len < sizeof(struct iphdr) || ip_hdr_len > 60) {
+	__u16 https_port = cfg && cfg->https_port ? cfg->https_port : 443;
+
+	// 2. Optional UDP/443 QUIC drop so browsers cleanly fall back to inspected TLS 1.3 over TCP
+	if (ip->protocol == IPPROTO_UDP && cfg && cfg->block_quic) {
+		struct udphdr *udp = (void *)ip + ip_hdr_len;
+		if ((void *)(udp + 1) > data_end) {
+			return TC_ACT_OK;
+		}
+		if (bpf_ntohs(udp->dest) == https_port && !is_ip_active(&bypass_ips, ip->daddr)) {
+			inc_stat(STAT_TC_QUIC_DROPPED);
+			return TC_ACT_SHOT;
+		}
+		return TC_ACT_OK;
+	}
+
+	if (ip->protocol != IPPROTO_TCP) {
 		return TC_ACT_OK;
 	}
 
@@ -208,13 +224,12 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 
 	__u16 dport = bpf_ntohs(tcp->dest);
 	__u16 http_port = cfg && cfg->http_port ? cfg->http_port : 80;
-	__u16 https_port = cfg && cfg->https_port ? cfg->https_port : 443;
 
 	if (dport != http_port && dport != https_port) {
 		return TC_ACT_OK;
 	}
 
-	// 2. Whitelisted / TLS-bypass destinations skip proxy mark
+	// 3. Whitelisted / TLS-bypass destinations skip proxy mark
 	if (is_ip_active(&bypass_ips, ip->daddr)) {
 		inc_stat(STAT_TC_BYPASSED);
 		if (cfg && cfg->emit_events && tcp->syn && !tcp->ack) {
@@ -223,7 +238,7 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 		return TC_ACT_OK;
 	}
 
-	// 3. Mark uncategorized HTTP/HTTPS traffic for Linux TPROXY delivery to Go proxy
+	// 4. Mark uncategorized HTTP/HTTPS traffic for Linux TPROXY delivery to Go proxy
 	if (cfg && cfg->enable_redirect && cfg->proxy_mark != 0) {
 		skb->mark = cfg->proxy_mark;
 		inc_stat(STAT_TC_REDIRECTED);

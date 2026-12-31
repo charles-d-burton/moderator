@@ -18,18 +18,21 @@ type Config struct {
 	Blocklist BlocklistConfig `yaml:"blocklist"`
 	Policy    PolicyConfig    `yaml:"policy"`
 	AI        AIConfig        `yaml:"ai"`
+	Auth      AuthConfig      `yaml:"auth"`
+	Classroom ClassroomConfig `yaml:"classroom"`
 	Dashboard DashboardConfig `yaml:"dashboard"`
 }
 
 type EBPFConfig struct {
-	Enabled        bool   `yaml:"enabled"`
-	Interface      string `yaml:"interface"`       // LAN-facing interface on Linux gateway (e.g. eth1)
-	AttachXDP      bool   `yaml:"attach_xdp"`      // Attach XDP fast-drop filter
-	AttachTC       bool   `yaml:"attach_tc"`       // Attach TC transparent proxy redirect & bypass filter
-	ProxyMark      uint32 `yaml:"proxy_mark"`      // fwmark used by policy routing for TPROXY (default 0x1)
-	RequireAttach  bool   `yaml:"require_attach"`  // Fail startup if eBPF cannot attach (false = graceful fallback)
-	BlockIPOnDNS   bool   `yaml:"block_ip_on_dns"` // Push IPs resolved for blacklisted domains into blocked_ips map
-	BypassTTLSecs  int    `yaml:"bypass_ttl_secs"` // TTL for whitelisted bypass IP entries
+	Enabled       bool   `yaml:"enabled"`
+	Interface     string `yaml:"interface"`       // LAN-facing interface on Linux gateway (e.g. eth1)
+	AttachXDP     bool   `yaml:"attach_xdp"`      // Attach XDP fast-drop filter
+	AttachTC      bool   `yaml:"attach_tc"`       // Attach TC transparent proxy redirect & bypass filter
+	ProxyMark     uint32 `yaml:"proxy_mark"`      // fwmark used by policy routing for TPROXY (default 0x1)
+	BlockQUIC     bool   `yaml:"block_quic"`      // Drop UDP/443 QUIC so browsers cleanly use TLS 1.3 over TCP/443
+	RequireAttach bool   `yaml:"require_attach"`  // Fail startup if eBPF cannot attach (false = graceful fallback)
+	BlockIPOnDNS  bool   `yaml:"block_ip_on_dns"` // Push IPs resolved for blacklisted domains into blocked_ips map
+	BypassTTLSecs int    `yaml:"bypass_ttl_secs"` // TTL for whitelisted bypass IP entries
 }
 
 type DNSConfig struct {
@@ -40,13 +43,15 @@ type DNSConfig struct {
 }
 
 type ProxyConfig struct {
-	ExplicitAddr          string `yaml:"explicit_addr"`           // HTTP/HTTPS CONNECT proxy listen address (e.g. ":8080")
-	TransparentHTTPAddr   string `yaml:"transparent_http_addr"`   // Linux TPROXY HTTP listen address (e.g. ":18080", empty to disable)
-	TransparentHTTPSAddr  string `yaml:"transparent_https_addr"`  // Linux TPROXY HTTPS listen address (e.g. ":18443", empty to disable)
-	MaxInspectBodyBytes   int64  `yaml:"max_inspect_body_bytes"`  // Max response bytes buffered for AI inspection (default 512KB)
-	UpstreamTimeoutSecs   int    `yaml:"upstream_timeout_secs"`   // Timeout for upstream origin requests
+	ExplicitAddr          string `yaml:"explicit_addr"`            // HTTP/HTTPS CONNECT proxy listen address (e.g. ":8080")
+	TransparentHTTPAddr   string `yaml:"transparent_http_addr"`    // Linux TPROXY HTTP listen address (e.g. ":18080", empty to disable)
+	TransparentHTTPSAddr  string `yaml:"transparent_https_addr"`   // Linux TPROXY HTTPS listen address (e.g. ":18443", empty to disable)
+	MaxInspectBodyBytes   int64  `yaml:"max_inspect_body_bytes"`   // Max response bytes buffered for AI inspection (default 512KB)
+	UpstreamTimeoutSecs   int    `yaml:"upstream_timeout_secs"`    // Timeout for upstream origin requests
 	AllowSubresFromParent bool   `yaml:"allow_subres_from_parent"` // Allow non-blacklisted subresources (CSS/JS/img) when Referer page is allowed
-	BlockPageReviewURL    string `yaml:"block_page_review_url"`   // Base URL of dashboard for review submissions
+	BlockPageReviewURL    string `yaml:"block_page_review_url"`    // Base URL of dashboard for review submissions
+	StrictUpstreamTLS     bool   `yaml:"strict_upstream_tls"`      // Verify far-end TLS certs strictly before minting leaf certs (default true)
+	StripAltSvc           bool   `yaml:"strip_alt_svc"`            // Strip Alt-Svc headers so browsers stay on inspected TLS 1.3 TCP
 }
 
 type CAConfig struct {
@@ -58,48 +63,93 @@ type CAConfig struct {
 }
 
 type BlocklistConfig struct {
+	AutoUpdate   bool            `yaml:"auto_update"`   // Automatically check & refresh enabled blocklists
 	SyncInterval string          `yaml:"sync_interval"` // Go duration, e.g. "6h"
 	CacheDir     string          `yaml:"cache_dir"`
-	Feeds        []BlocklistFeed `yaml:"feeds"`
+	Feeds        []BlocklistFeed `yaml:"feeds"` // Optional extra/override feeds merged with built-in HaGeZi catalog
 }
 
 type BlocklistFeed struct {
-	Name    string `yaml:"name"`
-	URL     string `yaml:"url"`
-	Format  string `yaml:"format"` // auto, domains, hosts, wildcard, abp
-	Enabled bool   `yaml:"enabled"`
+	Name        string `yaml:"name"`
+	Category    string `yaml:"category"` // security, ads_trackers, adult, gambling, social, piracy, scams, custom
+	Description string `yaml:"description"`
+	URL         string `yaml:"url"`
+	Format      string `yaml:"format"` // auto, domains, hosts, wildcard, abp
+	Enabled     bool   `yaml:"enabled"`
 }
 
 type PolicyConfig struct {
-	DefaultCacheTTL        string   `yaml:"default_cache_ttl"`        // e.g. "24h"
-	BlockedCacheTTL        string   `yaml:"blocked_cache_ttl"`        // e.g. "6h"
-	FailClosed             bool     `yaml:"fail_closed"`              // If AI inspection fails, block (true) or allow (false)
-	MinConfidenceToAllow   float64  `yaml:"min_confidence_to_allow"`  // Minimum AI confidence [0..1] to allow a page
-	InitialWhitelist       []string `yaml:"initial_whitelist"`        // Seeded into DB on first run
-	InitialBlacklist       []string `yaml:"initial_blacklist"`        // Seeded into DB on first run
-	InitialBypassDomains   []string `yaml:"initial_bypass_domains"`   // Domains that bypass MITM TLS (e.g., OCSP, school SSO/MDM)
+	DefaultCacheTTL      string   `yaml:"default_cache_ttl"`       // e.g. "24h"
+	BlockedCacheTTL      string   `yaml:"blocked_cache_ttl"`       // e.g. "6h"
+	FailClosed           bool     `yaml:"fail_closed"`             // If AI inspection fails, block (true) or allow (false)
+	MinConfidenceToAllow float64  `yaml:"min_confidence_to_allow"` // Minimum AI confidence [0..1] to allow a page
+	InitialWhitelist     []string `yaml:"initial_whitelist"`       // Seeded into DB on first run
+	InitialBlacklist     []string `yaml:"initial_blacklist"`       // Seeded into DB on first run
+	InitialBypassDomains []string `yaml:"initial_bypass_domains"`  // Domains that bypass MITM TLS (e.g., OCSP, school SSO/MDM)
 }
 
 type AIConfig struct {
-	Provider       string            `yaml:"provider"`        // openai, ollama, anthropic, gemini, heuristic
-	Model          string            `yaml:"model"`           // e.g. gpt-4o-mini, llama3.2, claude-3-5-haiku-latest, gemini-2.5-flash
-	Endpoint       string            `yaml:"endpoint"`        // Custom base URL (OpenAI-compatible / Ollama / vLLM)
-	APIKey         string            `yaml:"api_key"`         // Literal key or overridden by env var
-	APIKeyEnv      string            `yaml:"api_key_env"`     // Env var name holding API key (e.g. OPENAI_API_KEY)
-	TimeoutSecs    int               `yaml:"timeout_secs"`    // Per-inspection timeout
-	MaxContentChars int              `yaml:"max_content_chars"` // Max extracted page text sent to the AI
-	GradeLevel     string            `yaml:"grade_level"`     // e.g. "K-12", "Middle School (6-8)", "High School (9-12)"
-	AllowedTopics  []string          `yaml:"allowed_topics"`
-	BlockedTopics  []string          `yaml:"blocked_topics"`
-	CustomPrompt   string            `yaml:"custom_prompt"`
-	ExtraHeaders   map[string]string `yaml:"extra_headers"`
+	Provider        string            `yaml:"provider"`          // openai, ollama, anthropic, gemini, heuristic
+	Model           string            `yaml:"model"`             // e.g. gpt-4o-mini, llama3.2, claude-3-5-haiku-latest, gemini-2.5-flash
+	Endpoint        string            `yaml:"endpoint"`          // Custom base URL (OpenAI-compatible / Ollama / vLLM)
+	APIKey          string            `yaml:"api_key"`           // Literal key or overridden by env var
+	APIKeyEnv       string            `yaml:"api_key_env"`       // Env var name holding API key (e.g. OPENAI_API_KEY)
+	TimeoutSecs     int               `yaml:"timeout_secs"`      // Per-inspection timeout
+	MaxContentChars int               `yaml:"max_content_chars"` // Max extracted page text sent to the AI
+	GradeLevel      string            `yaml:"grade_level"`       // e.g. "K-12", "Middle School (6-8)", "High School (9-12)"
+	AllowedTopics   []string          `yaml:"allowed_topics"`
+	BlockedTopics   []string          `yaml:"blocked_topics"`
+	CustomPrompt    string            `yaml:"custom_prompt"`
+	ExtraHeaders    map[string]string `yaml:"extra_headers"`
+}
+
+// AuthConfig configures local password authentication and OIDC/OAuth2 SSO providers
+// (Google Workspace, Microsoft Entra ID, Okta, or any standard OIDC provider).
+type AuthConfig struct {
+	Enabled         bool           `yaml:"enabled"`          // Require login for the teacher/admin portal
+	PublicBaseURL   string         `yaml:"public_base_url"`  // e.g. "http://localhost:9090" or "https://moderator.school.edu"
+	CookieSecure    bool           `yaml:"cookie_secure"`    // Set Secure flag on session cookies (enable behind HTTPS)
+	SessionTTLHours int            `yaml:"session_ttl_hours"`
+	LocalEnabled    bool           `yaml:"local_enabled"`
+	BootstrapAdmin  BootstrapAdmin `yaml:"bootstrap_admin"`
+	OIDCProviders   []OIDCProvider `yaml:"oidc_providers"`
+}
+
+type BootstrapAdmin struct {
+	Email    string `yaml:"email"`
+	Name     string `yaml:"name"`
+	Password string `yaml:"password"` // Overridden by MODERATOR_ADMIN_PASSWORD if set
+}
+
+type OIDCProvider struct {
+	ID              string   `yaml:"id"`               // Unique slug: google, entra, okta, clever, etc.
+	Name            string   `yaml:"name"`             // Display label: "Sign in with Okta"
+	Type            string   `yaml:"type"`             // google, entra, okta, oidc
+	Enabled         bool     `yaml:"enabled"`
+	IssuerURL       string   `yaml:"issuer_url"`       // e.g. https://accounts.google.com, https://login.microsoftonline.com/<tenant>/v2.0, https://<org>.okta.com/oauth2/default
+	TenantID        string   `yaml:"tenant_id"`        // Optional helper for Entra ID
+	ClientID        string   `yaml:"client_id"`
+	ClientSecret    string   `yaml:"client_secret"`
+	ClientSecretEnv string   `yaml:"client_secret_env"` // Env var holding client secret
+	Scopes          []string `yaml:"scopes"`
+	RoleClaim       string   `yaml:"role_claim"`    // Claim containing groups/roles (default: "groups" or "roles")
+	AdminGroups     []string `yaml:"admin_groups"`  // Group/role values granted admin role
+	TeacherGroups   []string `yaml:"teacher_groups"`// Group/role values granted teacher role
+	AdminEmails     []string `yaml:"admin_emails"`  // Specific emails always granted admin role
+	DefaultRole     string   `yaml:"default_role"`  // Fallback role if authenticated (teacher or "")
+}
+
+type ClassroomConfig struct {
+	GoogleEnabled        bool   `yaml:"google_enabled"`
+	GoogleBaseURL        string `yaml:"google_base_url"` // Defaults to https://classroom.googleapis.com
+	AutoSyncIntervalMins int    `yaml:"auto_sync_interval_mins"`
 }
 
 type DashboardConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	ListenAddr string `yaml:"listen_addr"` // e.g. ":9090"
-	Username   string `yaml:"username"`    // Optional basic auth username
-	Password   string `yaml:"password"`    // Optional basic auth password (or MODERATOR_ADMIN_PASSWORD env)
+	Username   string `yaml:"username"`    // Legacy basic auth fallback (unused when auth.enabled is true)
+	Password   string `yaml:"password"`
 }
 
 // Default returns a ready-to-run configuration with sensible defaults for schools.
@@ -112,6 +162,7 @@ func Default() *Config {
 			AttachXDP:     true,
 			AttachTC:      true,
 			ProxyMark:     1,
+			BlockQUIC:     true,
 			RequireAttach: false,
 			BlockIPOnDNS:  false,
 			BypassTTLSecs: 300,
@@ -130,6 +181,8 @@ func Default() *Config {
 			UpstreamTimeoutSecs:   20,
 			AllowSubresFromParent: true,
 			BlockPageReviewURL:    "http://localhost:9090",
+			StrictUpstreamTLS:     true,
+			StripAltSvc:           true,
 		},
 		CA: CAConfig{
 			CertPath:     "./data/ca/moderator-ca.crt",
@@ -139,22 +192,10 @@ func Default() *Config {
 			ValidDays:    3650,
 		},
 		Blocklist: BlocklistConfig{
+			AutoUpdate:   true,
 			SyncInterval: "6h",
 			CacheDir:     "./data/blocklists",
-			Feeds: []BlocklistFeed{
-				{
-					Name:    "hagezi-pro",
-					URL:     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt",
-					Format:  "domains",
-					Enabled: true,
-				},
-				{
-					Name:    "hagezi-tif",
-					URL:     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/tif.txt",
-					Format:  "domains",
-					Enabled: true,
-				},
-			},
+			Feeds:        nil, // Populated from built-in selectable HaGeZi category catalog
 		},
 		Policy: PolicyConfig{
 			DefaultCacheTTL:      "24h",
@@ -204,11 +245,26 @@ func Default() *Config {
 				"purely recreational gaming, social media feeds, and non-educational distractions",
 			},
 		},
+		Auth: AuthConfig{
+			Enabled:         true,
+			PublicBaseURL:   "http://localhost:9090",
+			CookieSecure:    false,
+			SessionTTLHours: 24,
+			LocalEnabled:    true,
+			BootstrapAdmin: BootstrapAdmin{
+				Email:    "admin@school.local",
+				Name:     "District Administrator",
+				Password: "moderator-change-me",
+			},
+		},
+		Classroom: ClassroomConfig{
+			GoogleEnabled:        true,
+			GoogleBaseURL:        "https://classroom.googleapis.com",
+			AutoSyncIntervalMins: 60,
+		},
 		Dashboard: DashboardConfig{
 			Enabled:    true,
 			ListenAddr: ":9090",
-			Username:   "teacher",
-			Password:   "",
 		},
 	}
 }
@@ -250,7 +306,14 @@ func applyEnv(cfg *Config) {
 		}
 	}
 	if v := os.Getenv("MODERATOR_ADMIN_PASSWORD"); v != "" {
+		cfg.Auth.BootstrapAdmin.Password = v
 		cfg.Dashboard.Password = v
+	}
+	for i := range cfg.Auth.OIDCProviders {
+		p := &cfg.Auth.OIDCProviders[i]
+		if p.ClientSecret == "" && p.ClientSecretEnv != "" {
+			p.ClientSecret = os.Getenv(p.ClientSecretEnv)
+		}
 	}
 }
 

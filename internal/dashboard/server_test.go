@@ -5,77 +5,150 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/charles-d-burton/moderator/internal/ai"
+	"github.com/charles-d-burton/moderator/internal/auth"
 	"github.com/charles-d-burton/moderator/internal/blocklist"
 	"github.com/charles-d-burton/moderator/internal/ca"
+	"github.com/charles-d-burton/moderator/internal/classroom"
 	"github.com/charles-d-burton/moderator/internal/config"
 	"github.com/charles-d-burton/moderator/internal/ebpfctrl"
 	"github.com/charles-d-burton/moderator/internal/policy"
 	"github.com/charles-d-burton/moderator/internal/store"
 )
 
-func TestTeacherDashboardAPIAndReviewFlow(t *testing.T) {
+func TestRoleBasedAccessControlAdminVsTeacher(t *testing.T) {
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
+	ctx := context.Background()
 
-	auth, _ := ca.LoadOrCreate(config.CAConfig{})
+	authCfg := config.AuthConfig{
+		Enabled:         true,
+		LocalEnabled:    true,
+		SessionTTLHours: 24,
+		BootstrapAdmin: config.BootstrapAdmin{
+			Email:    "admin@school.edu",
+			Name:     "District Admin",
+			Password: "AdminPassword123!",
+		},
+	}
+	authMgr := auth.NewManager(authCfg, config.ClassroomConfig{}, st, nil)
+	if err := authMgr.Bootstrap(ctx); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+
+	// Create two teachers + two classrooms + two students.
+	tHash, _ := auth.HashPassword("TeacherPass123!")
+	teacherA, _ := st.UpsertUser(ctx, store.User{Email: "teachera@school.edu", Name: "Teacher A", Role: store.RoleTeacher, PasswordHash: tHash, Active: true})
+	teacherB, _ := st.UpsertUser(ctx, store.User{Email: "teacherb@school.edu", Name: "Teacher B", Role: store.RoleTeacher, PasswordHash: tHash, Active: true})
+
+	roomA, _ := st.UpsertClassroom(ctx, store.Classroom{Name: "Biology 101", Source: "manual"})
+	roomB, _ := st.UpsertClassroom(ctx, store.Classroom{Name: "World History", Source: "manual"})
+	_ = st.AssignTeacherToClassroom(ctx, roomA.ID, teacherA.ID)
+	_ = st.AssignTeacherToClassroom(ctx, roomB.ID, teacherB.ID)
+
+	stuA, _ := st.UpsertStudent(ctx, store.Student{Email: "alice@school.edu", FullName: "Alice", DeviceIP: "10.0.0.10"})
+	stuB, _ := st.UpsertStudent(ctx, store.Student{Email: "bob@school.edu", FullName: "Bob", DeviceIP: "10.0.0.20"})
+	_ = st.EnrollStudent(ctx, roomA.ID, stuA.ID)
+	_ = st.EnrollStudent(ctx, roomB.ID, stuB.ID)
+
+	// Log browsing activity for Alice and Bob.
+	_ = st.LogAudit(ctx, store.AuditEntry{ClientIP: "10.0.0.10", StudentID: stuA.ID, StudentEmail: stuA.Email, Domain: "bio.org", URL: "https://bio.org/cells", Action: "allow", Source: "ai"})
+	_ = st.LogAudit(ctx, store.AuditEntry{ClientIP: "10.0.0.20", StudentID: stuB.ID, StudentEmail: stuB.Email, Domain: "history.org", URL: "https://history.org/rome", Action: "allow", Source: "ai"})
+
+	authCA, _ := ca.LoadOrCreate(config.CAConfig{})
 	lists := blocklist.NewManager(config.BlocklistConfig{}, st, nil)
+	_ = lists.SeedCatalog(ctx)
 	aiCfg := config.AIConfig{Provider: "heuristic", GradeLevel: "K-12"}
 	ins, _ := ai.NewConfigurableInspector(aiCfg)
 	eng := policy.NewEngine(config.Default().Policy, aiCfg, st, lists, ins, nil)
 	ebpfCtrl := ebpfctrl.New(config.EBPFConfig{}, nil)
 	defer ebpfCtrl.Close()
+	classSvc := classroom.NewService(config.ClassroomConfig{}, st, nil)
+	_ = classSvc.ReloadRegistry(ctx)
 
-	dash := NewServer(config.DashboardConfig{Enabled: true}, st, lists, eng, ins, auth, ebpfCtrl, nil, nil)
+	dash := NewServer(config.DashboardConfig{Enabled: true}, st, lists, eng, ins, authCA, ebpfCtrl, nil, authMgr, classSvc, nil)
 	ts := httptest.NewServer(dash.Handler())
 	defer ts.Close()
 
-	// 1. Download School Root CA cert.
-	caResp, err := http.Get(ts.URL + "/ca.crt")
-	if err != nil || caResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /ca.crt failed: %v", err)
+	// Unauthenticated API call MUST return 401.
+	unauthResp, _ := http.Get(ts.URL + "/api/overview")
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/overview, got %d", unauthResp.StatusCode)
 	}
-	_ = caResp.Body.Close()
+	_ = unauthResp.Body.Close()
 
-	// 2. Student submits a review request from the block page.
-	revBody := `{"url":"https://mixed.org/physics/lab1","domain":"mixed.org","student_note":"AP Physics homework","original_reason":"Uncategorized"}`
-	resp, err := http.Post(ts.URL+"/api/reviews", "application/json", strings.NewReader(revBody))
-	if err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST /api/reviews failed: err=%v status=%v", err, resp.StatusCode)
+	// Login as Teacher A.
+	teacherClient := loginClient(t, ts.URL, "teachera@school.edu", "TeacherPass123!")
+
+	// Teacher A sees ONLY Alice's audit log (NOT Bob's!).
+	auditResp, _ := teacherClient.Get(ts.URL + "/api/audit")
+	var teacherAudit []store.AuditEntry
+	_ = json.NewDecoder(auditResp.Body).Decode(&teacherAudit)
+	_ = auditResp.Body.Close()
+	if len(teacherAudit) != 1 || teacherAudit[0].StudentEmail != "alice@school.edu" {
+		t.Fatalf("expected Teacher A to see only Alice's activity, got %+v", teacherAudit)
 	}
-	var created store.ReviewRequest
-	_ = json.NewDecoder(resp.Body).Decode(&created)
-	_ = resp.Body.Close()
 
-	// 3. Teacher approves ONLY that specific URL.
-	resBody := bytes.NewBufferString(`{"decision":"approved_url"}`)
-	resp2, err := http.Post(ts.URL+"/api/reviews/1/resolve", "application/json", resBody)
-	if err != nil || resp2.StatusCode != http.StatusOK {
-		t.Fatalf("resolve review failed: err=%v status=%d", err, resp2.StatusCode)
+	// Teacher A is forbidden from Admin-only endpoints (/api/feeds, /api/users).
+	feedsResp, _ := teacherClient.Get(ts.URL + "/api/feeds")
+	if feedsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for teacher accessing /api/feeds, got %d", feedsResp.StatusCode)
 	}
-	_ = resp2.Body.Close()
+	_ = feedsResp.Body.Close()
 
-	// 4. Policy engine now allows that specific page via teacher_override, while another page on mixed.org still needs AI!
-	p1 := eng.PreCheck(context.Background(), "mixed.org", "https://mixed.org/physics/lab1")
+	// Login as Admin -> sees BOTH Alice and Bob globally, and CAN access /api/feeds!
+	adminClient := loginClient(t, ts.URL, "admin@school.edu", "AdminPassword123!")
+	adminAuditResp, _ := adminClient.Get(ts.URL + "/api/audit")
+	var adminAudit []store.AuditEntry
+	_ = json.NewDecoder(adminAuditResp.Body).Decode(&adminAudit)
+	_ = adminAuditResp.Body.Close()
+	if len(adminAudit) != 2 {
+		t.Fatalf("expected Admin to see all 2 audit entries globally, got %d", len(adminAudit))
+	}
+
+	adminFeedsResp, _ := adminClient.Get(ts.URL + "/api/feeds")
+	if adminFeedsResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for admin accessing /api/feeds, got %d", adminFeedsResp.StatusCode)
+	}
+	_ = adminFeedsResp.Body.Close()
+
+	// Student review request for Alice -> Teacher A approves URL -> immediately allowed!
+	revBody := `{"url":"https://mixed.org/biology/lab1","domain":"mixed.org","student_email":"alice@school.edu","student_note":"AP Bio lab"}`
+	rResp, _ := http.Post(ts.URL+"/api/reviews", "application/json", strings.NewReader(revBody))
+	if rResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for student review request, got %d", rResp.StatusCode)
+	}
+	_ = rResp.Body.Close()
+
+	resResp, _ := teacherClient.Post(ts.URL+"/api/reviews/1/resolve", "application/json", bytes.NewBufferString(`{"decision":"approved_url"}`))
+	if resResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected Teacher A to resolve Alice's review request, got %d", resResp.StatusCode)
+	}
+	_ = resResp.Body.Close()
+
+	p1 := eng.PreCheck(ctx, "mixed.org", "https://mixed.org/biology/lab1")
 	if p1.Action != policy.ActionAllow || p1.Source != "teacher_override" {
-		t.Fatalf("expected teacher_override allow for approved URL, got %+v", p1)
+		t.Fatalf("expected approved URL allowed via teacher_override, got %+v", p1)
 	}
-	p2 := eng.PreCheck(context.Background(), "mixed.org", "https://mixed.org/games/other")
-	if p2.Action != policy.ActionNeedAI {
-		t.Fatalf("expected other URL on same domain to still require AI, got %+v", p2)
-	}
+}
 
-	// 5. Verify overview API returns JSON.
-	ovResp, err := http.Get(ts.URL + "/api/overview")
-	if err != nil || ovResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/overview failed: %v", err)
+func loginClient(t *testing.T, baseURL, email, password string) *http.Client {
+	t.Helper()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	payload, _ := json.Marshal(map[string]string{"email": email, "password": password})
+	resp, err := client.Post(baseURL+"/api/auth/login", "application/json", bytes.NewReader(payload))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("login(%s) failed: err=%v status=%v", email, err, resp)
 	}
-	_ = ovResp.Body.Close()
+	_ = resp.Body.Close()
+	return client
 }

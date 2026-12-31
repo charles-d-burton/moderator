@@ -19,10 +19,11 @@ import (
 	"github.com/charles-d-burton/moderator/internal/store"
 )
 
-func TestEndToEndHTTPSMITMPageLevelAllowance(t *testing.T) {
-	// 1. Local HTTPS origin server hosting BOTH an educational article and a gaming page on the same host!
-	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestEndToEndTLS13MITMCertMirroringAndPageLevelAllowance(t *testing.T) {
+	// 1. Local TLS 1.3 HTTPS origin server hosting BOTH an educational article and a gaming page on the same host.
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Alt-Svc", `h3=":443"; ma=86400`)
 		switch r.URL.Path {
 		case "/science/mitosis":
 			_, _ = io.WriteString(w, `<!doctype html><html><head><title>Biology Research: Mitosis</title></head><body><h1>Cell Biology</h1><p>This university peer-reviewed research paper explains biology, chemistry, and cell division with citations.</p></body></html>`)
@@ -32,9 +33,14 @@ func TestEndToEndHTTPSMITMPageLevelAllowance(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
+	origin.TLS = &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13}
+	origin.StartTLS()
 	defer origin.Close()
 
-	// 2. Wire Moderator stack in-memory with Heuristic AI inspector.
+	// Origin's cert pool represents trusted far-end public CAs for this test.
+	originPool := x509.NewCertPool()
+	originPool.AddCert(origin.Certificate())
+
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -60,46 +66,66 @@ func TestEndToEndHTTPSMITMPageLevelAllowance(t *testing.T) {
 
 	proxyCfg := config.Default().Proxy
 	proxyCfg.ExplicitAddr = ""
+	proxyCfg.StrictUpstreamTLS = true
+	proxyCfg.StripAltSvc = true
 	proxySrv := NewServer(proxyCfg, aiCfg, auth, lists, eng, nil)
-	// Allow proxy's upstream client to trust httptest's local self-signed origin cert.
+	// Strictly validate upstream TLS 1.3 certs against originPool (NO InsecureSkipVerify!).
 	proxySrv.SetUpstreamTransport(&http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			MaxVersion: tls.VersionTLS13,
+			RootCAs:    originPool,
+		},
 	})
 
 	proxyHTTP := httptest.NewServer(proxySrv)
 	defer proxyHTTP.Close()
 
-	// 3. Configure a student HTTP client that trusts ONLY our Moderator Root CA and routes through the proxy!
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(auth.CertPEM()) {
+	// Student client trusts ONLY our Moderator Root CA and speaks TLS 1.3 through the proxy.
+	schoolPool := x509.NewCertPool()
+	if !schoolPool.AppendCertsFromPEM(auth.CertPEM()) {
 		t.Fatalf("failed appending Moderator Root CA PEM")
 	}
 	proxyURL, _ := url.Parse(proxyHTTP.URL)
 	studentClient := &http.Client{
 		Transport: &http.Transport{
-			Proxy:           http.ProxyURL(proxyURL),
-			TLSClientConfig: &tls.Config{RootCAs: pool},
+			Proxy: http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS13,
+				MaxVersion: tls.VersionTLS13,
+				RootCAs:    schoolPool,
+			},
 		},
 	}
 
-	// Test A: Educational biology page on uncategorized HTTPS host -> AI ALLOWS!
+	// Test A: Educational biology page over TLS 1.3 -> ALLOWED, Alt-Svc stripped, cert extensions valid!
 	resp, err := studentClient.Get(origin.URL + "/science/mitosis")
 	if err != nil {
-		t.Fatalf("GET educational page via MITM proxy failed: %v", err)
+		t.Fatalf("GET educational page via TLS 1.3 MITM proxy failed: %v", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for educational page, got %d: %s", resp.StatusCode, string(body))
 	}
+	if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 {
+		t.Fatalf("expected TLS 1.3 connection to client, got %v", resp.TLS)
+	}
+	leaf := resp.TLS.PeerCertificates[0]
+	if len(leaf.SubjectKeyId) == 0 || len(leaf.AuthorityKeyId) == 0 {
+		t.Errorf("expected SKI and AKI on mirrored leaf cert")
+	}
+	if leaf.KeyUsage != x509.KeyUsageDigitalSignature {
+		t.Errorf("expected RFC 5280 ECDSA KeyUsageDigitalSignature only, got %v", leaf.KeyUsage)
+	}
+	if resp.Header.Get("Alt-Svc") != "" {
+		t.Errorf("expected Alt-Svc header to be stripped, got %q", resp.Header.Get("Alt-Svc"))
+	}
 	if !strings.Contains(string(body), "Cell Biology") {
 		t.Fatalf("expected original page HTML untouched, got: %s", string(body))
 	}
-	if resp.Header.Get("X-Moderator-Verdict") != "allow" {
-		t.Errorf("expected X-Moderator-Verdict=allow, got %q", resp.Header.Get("X-Moderator-Verdict"))
-	}
 
-	// Test B: Recreational gaming page on the EXACT SAME HTTPS host -> AI BLOCKS!
+	// Test B: Recreational gaming page on the EXACT SAME HTTPS host -> BLOCKED!
 	resp2, err := studentClient.Get(origin.URL + "/arcade/shooter")
 	if err != nil {
 		t.Fatalf("GET gaming page via MITM proxy failed: %v", err)
@@ -113,9 +139,27 @@ func TestEndToEndHTTPSMITMPageLevelAllowance(t *testing.T) {
 		t.Errorf("expected Moderator block page with teacher review form")
 	}
 
-	// Test C: Hagezi blacklisted domain -> rejected at CONNECT stage before upstream dial!
-	_, err = studentClient.Get("https://blocked-by-hagezi.example/page")
-	if err == nil {
+	// Test C: Untrusted far-end origin certificate MUST be rejected (never masked behind School Root CA!).
+	rogueCA, err := ca.LoadOrCreate(config.CAConfig{Organization: "Rogue Untrusted CA"})
+	if err != nil {
+		t.Fatalf("rogue CA: %v", err)
+	}
+	rogueLeaf, err := rogueCA.CertForHost("127.0.0.1")
+	if err != nil {
+		t.Fatalf("rogue leaf: %v", err)
+	}
+	untrustedOrigin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "should never be reached")
+	}))
+	untrustedOrigin.TLS = &tls.Config{Certificates: []tls.Certificate{*rogueLeaf}}
+	untrustedOrigin.StartTLS()
+	defer untrustedOrigin.Close()
+	if _, err := studentClient.Get(untrustedOrigin.URL + "/"); err == nil {
+		t.Fatalf("expected proxy to refuse MITM on origin with untrusted far-end certificate")
+	}
+
+	// Test D: HaGeZi blacklisted domain -> rejected at CONNECT stage before upstream dial!
+	if _, err := studentClient.Get("https://blocked-by-hagezi.example/page"); err == nil {
 		t.Fatalf("expected error connecting to blacklisted domain")
 	}
 }

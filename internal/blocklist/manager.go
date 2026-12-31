@@ -33,6 +33,7 @@ type cacheOpKind uint8
 
 const (
 	cacheOpSet cacheOpKind = iota
+	cacheOpDelete
 	cacheOpGetCount
 	cacheOpSnapshotFeeds
 )
@@ -46,8 +47,9 @@ type cacheReq struct {
 	done      chan struct{}
 }
 
-// Manager maintains Hagezi/external blocklist feeds and custom teacher rules
-// using a channel-owned state actor and an atomic.Pointer snapshot (no mutexes).
+// Manager maintains selectable categorized HaGeZi/external blocklist feeds and
+// custom teacher rules using a channel-owned state actor and atomic.Pointer
+// snapshots (zero mutexes).
 type Manager struct {
 	cfg      config.BlocklistConfig
 	store    *store.Store
@@ -66,7 +68,7 @@ func NewManager(cfg config.BlocklistConfig, st *store.Store, logger *slog.Logger
 		store:   st,
 		client:  &http.Client{Timeout: 45 * time.Second},
 		logger:  logger,
-		cacheCh: make(chan cacheReq, 16),
+		cacheCh: make(chan cacheReq, 32),
 	}
 	m.snapshot.Store(&RuleSnapshot{
 		FeedBlacklist:   NewDomainTrie(),
@@ -78,13 +80,17 @@ func NewManager(cfg config.BlocklistConfig, st *store.Store, logger *slog.Logger
 	return m
 }
 
-// runCacheActor exclusively owns the feedCache map so no mutex is needed.
 func (m *Manager) runCacheActor() {
 	feedCache := make(map[string][]string)
 	for req := range m.cacheCh {
 		switch req.kind {
 		case cacheOpSet:
 			feedCache[req.feedName] = req.domains
+			if req.done != nil {
+				close(req.done)
+			}
+		case cacheOpDelete:
+			delete(feedCache, req.feedName)
 			if req.done != nil {
 				close(req.done)
 			}
@@ -106,6 +112,12 @@ func (m *Manager) setFeedDomains(feedName string, domains []string) {
 	<-done
 }
 
+func (m *Manager) deleteFeedDomains(feedName string) {
+	done := make(chan struct{})
+	m.cacheCh <- cacheReq{kind: cacheOpDelete, feedName: feedName, done: done}
+	<-done
+}
+
 func (m *Manager) getFeedCount(feedName string) int {
 	ch := make(chan int, 1)
 	m.cacheCh <- cacheReq{kind: cacheOpGetCount, feedName: feedName, countResp: ch}
@@ -118,11 +130,43 @@ func (m *Manager) snapshotFeeds() map[string][]string {
 	return <-ch
 }
 
-// LoadCachedFeeds loads any previously cached feed files from disk so startup
-// works instantaneously and offline, then rebuilds the snapshot with DB rules.
+// SeedCatalog populates SQLite with the built-in selectable HaGeZi category
+// catalog plus any custom feeds from config.yaml (preserving existing admin toggles).
+func (m *Manager) SeedCatalog(ctx context.Context) error {
+	for _, f := range DefaultHageziCatalog() {
+		if err := m.store.SeedFeed(ctx, f); err != nil {
+			return err
+		}
+	}
+	for _, f := range m.cfg.Feeds {
+		cat := f.Category
+		if cat == "" {
+			cat = "custom"
+		}
+		if err := m.store.SeedFeed(ctx, store.FeedStatus{
+			Name:        f.Name,
+			Category:    cat,
+			Description: f.Description,
+			URL:         f.URL,
+			Format:      f.Format,
+			Enabled:     f.Enabled,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LoadCachedFeeds loads any previously cached enabled feed files from disk so
+// startup works instantaneously and offline, then rebuilds the snapshot with DB rules.
 func (m *Manager) LoadCachedFeeds(ctx context.Context) error {
-	for _, feed := range m.cfg.Feeds {
+	feeds, err := m.store.ListFeedStatuses(ctx)
+	if err != nil {
+		return err
+	}
+	for _, feed := range feeds {
 		if !feed.Enabled {
+			m.deleteFeedDomains(feed.Name)
 			continue
 		}
 		path := m.cachePath(feed.Name)
@@ -137,15 +181,36 @@ func (m *Manager) LoadCachedFeeds(ctx context.Context) error {
 			continue
 		}
 		m.setFeedDomains(feed.Name, domains)
-		m.logger.Info("loaded cached blocklist feed", "feed", feed.Name, "domains", len(domains))
+		m.logger.Info("loaded cached blocklist feed", "feed", feed.Name, "category", feed.Category, "domains", len(domains))
 	}
-
 	return m.ReloadRules(ctx)
 }
 
-// SyncAll downloads all enabled feeds (e.g. Hagezi DNS blocklists), saves them
-// to the local cache dir, updates feed statuses in SQLite, and atomically swaps
-// the compiled trie snapshot.
+// SetFeedEnabled enables or disables a single blocklist feed by name and updates
+// the active trie snapshot immediately (syncing in the background if newly enabled).
+func (m *Manager) SetFeedEnabled(ctx context.Context, name string, enabled bool) error {
+	if err := m.store.SetFeedEnabled(ctx, name, enabled); err != nil {
+		return err
+	}
+	if !enabled {
+		m.deleteFeedDomains(name)
+		return m.ReloadRules(ctx)
+	}
+	// Load from disk cache immediately if present, then sync latest if online.
+	_ = m.LoadCachedFeeds(ctx)
+	return nil
+}
+
+// SetCategoryEnabled enables or disables all blocklist feeds in a category (e.g. adult, gambling, social, security).
+func (m *Manager) SetCategoryEnabled(ctx context.Context, category string, enabled bool) error {
+	if err := m.store.SetCategoryEnabled(ctx, category, enabled); err != nil {
+		return err
+	}
+	return m.LoadCachedFeeds(ctx)
+}
+
+// SyncAll downloads all enabled feeds from SQLite using conditional HTTP ETag /
+// Last-Modified headers so unchanged lists return 304 Not Modified cleanly.
 func (m *Manager) SyncAll(ctx context.Context) error {
 	if m.cfg.CacheDir != "" {
 		if err := os.MkdirAll(m.cfg.CacheDir, 0o755); err != nil {
@@ -153,39 +218,57 @@ func (m *Manager) SyncAll(ctx context.Context) error {
 		}
 	}
 
+	feeds, err := m.store.ListFeedStatuses(ctx)
+	if err != nil {
+		return err
+	}
+
 	var firstErr error
-	for _, feed := range m.cfg.Feeds {
-		st := store.FeedStatus{
-			Name:    feed.Name,
-			URL:     feed.URL,
-			Format:  feed.Format,
-			Enabled: feed.Enabled,
-		}
+	for _, feed := range feeds {
 		if !feed.Enabled {
-			_ = m.store.UpsertFeedStatus(ctx, st)
+			m.deleteFeedDomains(feed.Name)
 			continue
 		}
 
-		domains, err := m.fetchFeed(ctx, feed)
+		res, err := m.fetchFeedConditional(ctx, feed)
 		now := time.Now().UTC()
 		if err != nil {
 			m.logger.Warn("blocklist sync failed", "feed", feed.Name, "url", feed.URL, "err", err)
-			st.LastError = err.Error()
-			st.EntryCount = int64(m.getFeedCount(feed.Name))
-			_ = m.store.UpsertFeedStatus(ctx, st)
+			feed.LastError = err.Error()
+			feed.EntryCount = int64(m.getFeedCount(feed.Name))
+			_ = m.store.UpsertFeedStatus(ctx, feed)
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
 
-		m.setFeedDomains(feed.Name, domains)
+		if res.notModified {
+			// Ensure cached file is loaded in memory if not already present.
+			if m.getFeedCount(feed.Name) == 0 {
+				if f, oerr := os.Open(m.cachePath(feed.Name)); oerr == nil {
+					if domains, perr := ParseFeed(f, feed.Format); perr == nil {
+						m.setFeedDomains(feed.Name, domains)
+					}
+					_ = f.Close()
+				}
+			}
+			feed.EntryCount = int64(m.getFeedCount(feed.Name))
+			feed.LastSync = &now
+			feed.LastError = ""
+			_ = m.store.UpsertFeedStatus(ctx, feed)
+			m.logger.Info("blocklist feed up to date (304)", "feed", feed.Name, "domains", feed.EntryCount)
+			continue
+		}
 
-		st.EntryCount = int64(len(domains))
-		st.LastSync = &now
-		st.LastError = ""
-		_ = m.store.UpsertFeedStatus(ctx, st)
-		m.logger.Info("synced blocklist feed", "feed", feed.Name, "domains", len(domains))
+		m.setFeedDomains(feed.Name, res.domains)
+		feed.EntryCount = int64(len(res.domains))
+		feed.ETag = res.etag
+		feed.LastModified = res.lastModified
+		feed.LastSync = &now
+		feed.LastError = ""
+		_ = m.store.UpsertFeedStatus(ctx, feed)
+		m.logger.Info("synced blocklist feed", "feed", feed.Name, "category", feed.Category, "domains", len(res.domains))
 	}
 
 	if err := m.ReloadRules(ctx); err != nil {
@@ -194,27 +277,54 @@ func (m *Manager) SyncAll(ctx context.Context) error {
 	return firstErr
 }
 
-func (m *Manager) fetchFeed(ctx context.Context, feed config.BlocklistFeed) ([]string, error) {
+type fetchResult struct {
+	domains      []string
+	etag         string
+	lastModified string
+	notModified  bool
+}
+
+func (m *Manager) fetchFeedConditional(ctx context.Context, feed store.FeedStatus) (fetchResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feed.URL, nil)
 	if err != nil {
-		return nil, err
+		return fetchResult{}, err
 	}
 	req.Header.Set("User-Agent", "Moderator-School-Filter/1.0")
+	// Only send conditional headers if we already have cached domains on disk or in memory.
+	hasCache := m.getFeedCount(feed.Name) > 0
+	if !hasCache && m.cfg.CacheDir != "" {
+		if _, err := os.Stat(m.cachePath(feed.Name)); err == nil {
+			hasCache = true
+		}
+	}
+	if hasCache {
+		if feed.ETag != "" {
+			req.Header.Set("If-None-Match", feed.ETag)
+		}
+		if feed.LastModified != "" {
+			req.Header.Set("If-Modified-Since", feed.LastModified)
+		}
+	}
+
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return nil, err
+		return fetchResult{}, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		return fetchResult{notModified: true}, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected HTTP %d from %s", resp.StatusCode, feed.URL)
+		return fetchResult{}, fmt.Errorf("unexpected HTTP %d from %s", resp.StatusCode, feed.URL)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024*1024))
 	if err != nil {
-		return nil, err
+		return fetchResult{}, err
 	}
 	domains, err := ParseFeed(bytes.NewReader(data), feed.Format)
 	if err != nil {
-		return nil, err
+		return fetchResult{}, err
 	}
 	if m.cfg.CacheDir != "" {
 		tmp := m.cachePath(feed.Name) + ".tmp"
@@ -222,12 +332,21 @@ func (m *Manager) fetchFeed(ctx context.Context, feed config.BlocklistFeed) ([]s
 			_ = os.Rename(tmp, m.cachePath(feed.Name))
 		}
 	}
-	return domains, nil
+	return fetchResult{
+		domains:      domains,
+		etag:         resp.Header.Get("ETag"),
+		lastModified: resp.Header.Get("Last-Modified"),
+	}, nil
 }
 
-// StartBackgroundSync periodically refreshes blocklist feeds until ctx is cancelled.
+// StartBackgroundSync periodically auto-updates enabled blocklists until ctx is cancelled.
 func (m *Manager) StartBackgroundSync(ctx context.Context) {
+	if !m.cfg.AutoUpdate {
+		m.logger.Info("blocklist auto-update disabled by configuration")
+		return
+	}
 	interval := m.cfg.SyncDuration()
+	m.logger.Info("blocklist automatic updater started", "interval", interval.String())
 	go func() {
 		_ = m.SyncAll(ctx)
 		ticker := time.NewTicker(interval)
@@ -243,7 +362,7 @@ func (m *Manager) StartBackgroundSync(ctx context.Context) {
 	}()
 }
 
-// ReloadRules compiles all feeds + DB rules into a fresh RuleSnapshot and swaps it atomically.
+// ReloadRules compiles all enabled feeds + DB rules into a fresh RuleSnapshot and swaps it atomically.
 func (m *Manager) ReloadRules(ctx context.Context) error {
 	rules, err := m.store.ListRules(ctx, "")
 	if err != nil {
@@ -297,7 +416,7 @@ func (m *Manager) Snapshot() *RuleSnapshot {
 	return m.snapshot.Load()
 }
 
-// CheckBlacklist checks custom blacklist (URL prefix + domain) and Hagezi feeds.
+// CheckBlacklist checks custom blacklist (URL prefix + domain) and HaGeZi feeds.
 func (m *Manager) CheckBlacklist(domain, rawURL string) (bool, string, string) {
 	snap := m.snapshot.Load()
 	normURL := normalizeURLForMatch(rawURL)

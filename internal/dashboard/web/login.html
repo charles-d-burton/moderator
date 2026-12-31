@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign In — Moderator School Portal</title>
+<link rel="icon" type="image/png" href="/logo.png">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: radial-gradient(circle at top, #13223a 0%, #0b1120 65%);
+    color: #e2e8f0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem;
+  }
+  .card {
+    width: 100%; max-width: 420px; background: #111827; border: 1px solid #1e293b;
+    border-radius: 16px; padding: 2rem; box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+  }
+  .head { text-align: center; margin-bottom: 1.5rem; }
+  .head img { width: 68px; height: 68px; border-radius: 14px; margin-bottom: 0.6rem; }
+  .head h1 { margin: 0; font-size: 1.4rem; }
+  .head p { margin: 0.3rem 0 0; color: #94a3b8; font-size: 0.9rem; }
+  .sso-list { display: flex; flex-direction: column; gap: 0.6rem; margin-bottom: 1.25rem; }
+  .sso-btn {
+    display: flex; align-items: center; justify-content: center; gap: 0.5rem;
+    padding: 0.7rem 1rem; border-radius: 9px; background: #1e293b; color: #f8fafc;
+    border: 1px solid #334155; text-decoration: none; font-weight: 600; font-size: 0.92rem;
+  }
+  .sso-btn:hover { background: #263449; border-color: #06b6d4; }
+  .divider {
+    display: flex; align-items: center; gap: 0.75rem; color: #64748b;
+    font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; margin: 1.1rem 0;
+  }
+  .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: #1e293b; }
+  form { display: flex; flex-direction: column; gap: 0.8rem; }
+  label { font-size: 0.82rem; color: #94a3b8; display: flex; flex-direction: column; gap: 0.3rem; }
+  input {
+    background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px;
+    padding: 0.68rem 0.85rem; font-size: 0.94rem;
+  }
+  button[type=submit] {
+    background: linear-gradient(135deg, #06b6d4, #10b981); color: #042f2e;
+    border: none; border-radius: 9px; padding: 0.75rem; font-weight: 800; font-size: 0.96rem;
+    cursor: pointer; margin-top: 0.3rem;
+  }
+  #err { color: #fca5a5; font-size: 0.86rem; min-height: 1.2rem; text-align: center; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="head">
+      <img src="/logo.png" alt="Moderator">
+      <h1>Moderator Portal</h1>
+      <p>Teacher &amp; Administrator Sign-In</p>
+    </div>
+
+    <div id="ssoWrap" style="display:none">
+      <div id="ssoList" class="sso-list"></div>
+      <div id="orDiv" class="divider">or local account</div>
+    </div>
+
+    <form id="loginForm">
+      <label>Email
+        <input id="email" type="email" autocomplete="username" placeholder="teacher@school.edu" required>
+      </label>
+      <label>Password
+        <input id="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button type="submit">Sign In</button>
+      <div id="err"></div>
+    </form>
+  </div>
+
+<script>
+async function init() {
+  const res = await fetch("/api/auth/providers");
+  const d = await res.json();
+  if (!d.auth_enabled) {
+    location.href = "/";
+    return;
+  }
+  if (d.providers && d.providers.length > 0) {
+    document.getElementById("ssoWrap").style.display = "block";
+    document.getElementById("ssoList").innerHTML = d.providers.map(p =>
+      `<a class="sso-btn" href="/auth/oidc/${encodeURIComponent(p.id)}/login">Sign in with ${p.name}</a>`
+    ).join("");
+  }
+  if (!d.local_enabled) {
+    document.getElementById("loginForm").style.display = "none";
+    document.getElementById("orDiv").style.display = "none";
+  }
+}
+
+document.getElementById("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById("err");
+  errEl.textContent = "";
+  const res = await fetch("/api/auth/login", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      email: document.getElementById("email").value,
+      password: document.getElementById("password").value
+    })
+  });
+  if (res.ok) {
+    location.href = "/";
+  } else {
+    const data = await res.json().catch(() => ({}));
+    errEl.textContent = data.error || "Sign-in failed";
+  }
+});
+
+init();
+</script>
+</body>
+</html>

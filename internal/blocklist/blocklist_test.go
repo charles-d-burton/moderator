@@ -2,7 +2,10 @@ package blocklist
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/charles-d-burton/moderator/internal/config"
@@ -70,39 +73,59 @@ func TestDomainTrieSuffixMatching(t *testing.T) {
 	}
 }
 
-func TestManagerBlacklistWhitelistBypass(t *testing.T) {
+func TestSelectableCategoryFeedsAndConditionalETagSync(t *testing.T) {
+	var hits atomic.Int32
+	var notModCount atomic.Int32
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("If-None-Match") == `"v1-etag"` {
+			notModCount.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1-etag"`)
+		_, _ = w.Write([]byte("casino.badbet.example\npoker.badbet.example\n"))
+	}))
+	defer feedSrv.Close()
+
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
 
-	mgr := NewManager(config.BlocklistConfig{}, st, nil)
 	ctx := context.Background()
+	mgr := NewManager(config.BlocklistConfig{CacheDir: t.TempDir()}, st, nil)
 
-	if err := mgr.InjectFeedDomains(ctx, "hagezi-pro", []string{"doubleclick.net", "evil.example"}); err != nil {
-		t.Fatalf("InjectFeedDomains: %v", err)
+	_ = st.SeedFeed(ctx, store.FeedStatus{
+		Name:     "test-gambling",
+		Category: "gambling",
+		URL:      feedSrv.URL,
+		Format:   "domains",
+		Enabled:  true,
+	})
+
+	// First sync downloads the feed and caches its ETag.
+	if err := mgr.SyncAll(ctx); err != nil {
+		t.Fatalf("first SyncAll: %v", err)
 	}
-	_, _ = st.AddRule(ctx, store.Rule{ListType: store.ListWhitelist, Pattern: "khanacademy.org"})
-	_, _ = st.AddRule(ctx, store.Rule{ListType: store.ListWhitelist, Pattern: "mixed.edu/science/"})
-	_, _ = st.AddRule(ctx, store.Rule{ListType: store.ListBypass, Pattern: "ocsp.digicert.com"})
-	if err := mgr.ReloadRules(ctx); err != nil {
-		t.Fatalf("ReloadRules: %v", err)
+	if ok, _, _ := mgr.CheckBlacklist("sub.casino.badbet.example", ""); !ok {
+		t.Fatalf("expected gambling domain blocked after sync")
 	}
 
-	if ok, _, src := mgr.CheckBlacklist("ad.doubleclick.net", "https://ad.doubleclick.net/x"); !ok || src != "hagezi-pro" {
-		t.Fatalf("expected doubleclick blocked by hagezi-pro, got ok=%v src=%q", ok, src)
+	// Second sync sends If-None-Match -> receives 304 Not Modified!
+	if err := mgr.SyncAll(ctx); err != nil {
+		t.Fatalf("second SyncAll: %v", err)
 	}
-	if ok, _, _ := mgr.CheckWhitelist("www.khanacademy.org", "https://www.khanacademy.org/math"); !ok {
-		t.Fatalf("expected khanacademy whitelisted")
+	if notModCount.Load() != 1 {
+		t.Fatalf("expected 1 conditional 304 Not Modified hit, got %d", notModCount.Load())
 	}
-	if ok, _, _ := mgr.CheckWhitelist("mixed.edu", "https://mixed.edu/science/biology"); !ok {
-		t.Fatalf("expected URL prefix whitelist match")
+
+	// Disabling the "gambling" category immediately removes those domains from active trie!
+	if err := mgr.SetCategoryEnabled(ctx, "gambling", false); err != nil {
+		t.Fatalf("SetCategoryEnabled: %v", err)
 	}
-	if ok, _, _ := mgr.CheckWhitelist("mixed.edu", "https://mixed.edu/games/arcade"); ok {
-		t.Fatalf("did not expect non-matching URL prefix to be whitelisted")
-	}
-	if !mgr.CheckBypass("ocsp.digicert.com") {
-		t.Fatalf("expected bypass domain match")
+	if ok, _, _ := mgr.CheckBlacklist("sub.casino.badbet.example", ""); ok {
+		t.Fatalf("expected gambling domain unblocked immediately after disabling category")
 	}
 }

@@ -10,8 +10,10 @@ import (
 	"syscall"
 
 	"github.com/charles-d-burton/moderator/internal/ai"
+	"github.com/charles-d-burton/moderator/internal/auth"
 	"github.com/charles-d-burton/moderator/internal/blocklist"
 	"github.com/charles-d-burton/moderator/internal/ca"
+	"github.com/charles-d-burton/moderator/internal/classroom"
 	"github.com/charles-d-burton/moderator/internal/config"
 	"github.com/charles-d-burton/moderator/internal/dashboard"
 	"github.com/charles-d-burton/moderator/internal/dnsfilter"
@@ -24,11 +26,12 @@ import (
 func main() {
 	var (
 		configPath    = flag.String("config", "", "Path to YAML config file (uses defaults if omitted)")
-		noSync        = flag.Bool("no-sync", false, "Skip initial online Hagezi blocklist sync")
+		noSync        = flag.Bool("no-sync", false, "Skip automatic online HaGeZi blocklist sync")
+		noAuth        = flag.Bool("no-auth", false, "Disable portal authentication for quick local dev")
 		enableEBPF    = flag.Bool("ebpf", false, "Enable Linux XDP/TC eBPF fast-path (overrides config)")
 		ebpfIface     = flag.String("iface", "", "Network interface for eBPF attachment (overrides config)")
 		proxyAddr     = flag.String("proxy-addr", "", "Explicit proxy listen address (overrides config)")
-		dashboardAddr = flag.String("dashboard-addr", "", "Teacher dashboard listen address (overrides config)")
+		dashboardAddr = flag.String("dashboard-addr", "", "Teacher/admin portal listen address (overrides config)")
 		dnsAddr       = flag.String("dns-addr", "", "DNS filter listen address (overrides config)")
 		aiProvider    = flag.String("ai-provider", "", "AI provider: heuristic, ollama, openai, anthropic, gemini")
 		aiModel       = flag.String("ai-model", "", "AI model name (overrides config)")
@@ -44,6 +47,9 @@ func main() {
 	}
 	if *enableEBPF {
 		cfg.EBPF.Enabled = true
+	}
+	if *noAuth {
+		cfg.Auth.Enabled = false
 	}
 	if *ebpfIface != "" {
 		cfg.EBPF.Interface = *ebpfIface
@@ -76,7 +82,20 @@ func main() {
 	}
 	defer st.Close()
 
-	// 2. Load or generate School Root CA for TLS inspection
+	// 2. Initialize Auth & RBAC (Local PBKDF2 + OIDC SSO for Google / Entra / Okta)
+	authMgr := auth.NewManager(cfg.Auth, cfg.Classroom, st, logger)
+	if err := authMgr.Bootstrap(ctx); err != nil {
+		logger.Error("failed bootstrapping admin user", "err", err)
+		os.Exit(1)
+	}
+
+	// 3. Initialize Classroom & Student Device Registry (with Google Classroom sync)
+	classSvc := classroom.NewService(cfg.Classroom, st, logger)
+	if err := classSvc.ReloadRegistry(ctx); err != nil {
+		logger.Warn("failed loading student registry", "err", err)
+	}
+
+	// 4. Load or generate School Root CA for TLS 1.3 inspection
 	authority, err := ca.LoadOrCreate(cfg.CA)
 	if err != nil {
 		logger.Error("failed initializing Root CA", "err", err)
@@ -84,13 +103,16 @@ func main() {
 	}
 	logger.Info("School Root CA ready", "cert", cfg.CA.CertPath, "subject", authority.RootCert().Subject.CommonName)
 
-	// 3. Initialize Blocklist Manager (Hagezi feeds + custom teacher lists)
+	// 5. Initialize Categorized Blocklist Manager & seed HaGeZi catalog
 	lists := blocklist.NewManager(cfg.Blocklist, st, logger)
+	if err := lists.SeedCatalog(ctx); err != nil {
+		logger.Warn("failed seeding HaGeZi catalog", "err", err)
+	}
 	if err := lists.LoadCachedFeeds(ctx); err != nil {
 		logger.Warn("failed loading cached feeds", "err", err)
 	}
 
-	// 4. Initialize Configurable AI Inspector
+	// 6. Initialize Configurable AI Inspector
 	inspector, err := ai.NewConfigurableInspector(cfg.AI)
 	if err != nil {
 		logger.Error("failed initializing AI inspector", "err", err)
@@ -98,13 +120,13 @@ func main() {
 	}
 	logger.Info("AI inspector ready", "provider", inspector.Name(), "grade_level", cfg.AI.GradeLevel)
 
-	// 5. Initialize Policy Engine & seed default school rules
+	// 7. Initialize Policy Engine & seed default school rules
 	engine := policy.NewEngine(cfg.Policy, cfg.AI, st, lists, inspector, logger)
 	if err := engine.SeedInitialRules(ctx); err != nil {
 		logger.Warn("failed seeding initial rules", "err", err)
 	}
 
-	// 6. Start eBPF Fast-Path Controller (XDP + TC)
+	// 8. Start eBPF Fast-Path Controller (XDP + TC + optional QUIC blocking)
 	ebpfCtrl := ebpfctrl.New(cfg.EBPF, logger)
 	ebpfCtrl.SetEventHandler(func(ev ebpfctrl.FlowEvent) {
 		logger.Debug("ebpf flow event",
@@ -120,7 +142,7 @@ func main() {
 	}
 	defer ebpfCtrl.Close()
 
-	// 7. Start DNS Filter
+	// 9. Start DNS Filter
 	dnsSrv := dnsfilter.NewServer(cfg.DNS, cfg.EBPF, lists, st, ebpfCtrl, logger)
 	if err := dnsSrv.Start(ctx); err != nil {
 		logger.Error("DNS filter failed to start", "err", err)
@@ -128,31 +150,33 @@ func main() {
 	}
 	defer dnsSrv.Close()
 
-	// 8. Start HTTP/HTTPS TLS-Intercepting Proxy (Explicit + Optional TPROXY)
+	// 10. Start HTTP/HTTPS TLS 1.3 Intercepting Proxy (wired to student device resolver!)
 	proxySrv := proxy.NewServer(cfg.Proxy, cfg.AI, authority, lists, engine, logger)
+	proxySrv.SetStudentResolver(classSvc.ResolveStudent)
 	if err := proxySrv.Start(ctx); err != nil {
 		logger.Error("MITM proxy failed to start", "err", err)
 		os.Exit(1)
 	}
 	defer proxySrv.Close()
 
-	// 9. Start Teacher Web Dashboard
-	dashSrv := dashboard.NewServer(cfg.Dashboard, st, lists, engine, inspector, authority, ebpfCtrl, proxySrv, logger)
+	// 11. Start Role-Based Teacher & Administrator Portal
+	dashSrv := dashboard.NewServer(cfg.Dashboard, st, lists, engine, inspector, authority, ebpfCtrl, proxySrv, authMgr, classSvc, logger)
 	if err := dashSrv.Start(ctx); err != nil {
-		logger.Error("teacher dashboard failed to start", "err", err)
+		logger.Error("portal failed to start", "err", err)
 		os.Exit(1)
 	}
 	defer dashSrv.Close()
 
-	// 10. Start periodic Hagezi blocklist feed sync
+	// 12. Start automatic conditional HaGeZi blocklist updater
 	if !*noSync {
 		lists.StartBackgroundSync(ctx)
 	}
 
 	logger.Info("Moderator is running",
 		"proxy", cfg.Proxy.ExplicitAddr,
-		"dashboard", cfg.Dashboard.ListenAddr,
+		"portal", cfg.Dashboard.ListenAddr,
 		"dns", cfg.DNS.ListenAddr,
+		"auth_enabled", cfg.Auth.Enabled,
 	)
 
 	<-ctx.Done()

@@ -1,11 +1,11 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -25,17 +25,24 @@ import (
 	"github.com/charles-d-burton/moderator/internal/policy"
 )
 
-// Server is Moderator's HTTP/HTTPS TLS-intercepting proxy supporting both
-// explicit CONNECT proxy mode and Linux TPROXY transparent gateway mode.
+// StudentResolver maps a client IP or request headers (e.g. X-Moderator-Student)
+// to a known student (studentID, studentEmail) for teacher-scoped audit visibility.
+type StudentResolver func(clientIP string, r *http.Request) (int64, string)
+
+// Server is Moderator's HTTP/HTTPS TLS 1.3-capable intercepting proxy supporting
+// both explicit CONNECT proxy mode and Linux TPROXY transparent gateway mode.
+// It strictly validates far-end TLS certificates before minting mirrored leaf
+// certificates, and uses Go's http.Server for full streaming & WebSocket support.
 type Server struct {
-	cfg        config.ProxyConfig
-	aiCfg      config.AIConfig
-	authority  *ca.Authority
-	lists      *blocklist.Manager
-	engine     *policy.Engine
-	transport  *http.Transport
-	logger     *slog.Logger
-	activeConn atomic.Int64
+	cfg             config.ProxyConfig
+	aiCfg           config.AIConfig
+	authority       *ca.Authority
+	lists           *blocklist.Manager
+	engine          *policy.Engine
+	transport       *http.Transport
+	logger          *slog.Logger
+	activeConn      atomic.Int64
+	studentResolver atomic.Pointer[StudentResolver]
 
 	explicitSrv *http.Server
 	tproxyHTTP  net.Listener
@@ -57,16 +64,24 @@ func NewServer(
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
+	sysRoots, _ := x509.SystemCertPool()
 	tr := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   timeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			MaxVersion:         tls.VersionTLS13,
+			RootCAs:            sysRoots,
+			InsecureSkipVerify: !cfg.StrictUpstreamTLS,
+		},
+		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
-		DisableCompression:    false,
 	}
 	return &Server{
 		cfg:       cfg,
@@ -79,9 +94,25 @@ func NewServer(
 	}
 }
 
-// SetUpstreamTransport allows tests to inject a custom RoundTripper/TLS config.
+// SetUpstreamTransport allows tests or custom deployments to override the upstream RoundTripper/TLS config.
 func (s *Server) SetUpstreamTransport(tr *http.Transport) {
 	s.transport = tr
+}
+
+// SetStudentResolver registers a lock-free resolver that attributes traffic to enrolled students.
+func (s *Server) SetStudentResolver(fn StudentResolver) {
+	if fn == nil {
+		s.studentResolver.Store(nil)
+		return
+	}
+	s.studentResolver.Store(&fn)
+}
+
+func (s *Server) resolveStudent(clientIP string, r *http.Request) (int64, string) {
+	if fnPtr := s.studentResolver.Load(); fnPtr != nil && *fnPtr != nil {
+		return (*fnPtr)(clientIP, r)
+	}
+	return 0, ""
 }
 
 func (s *Server) ActiveConnections() int64 {
@@ -100,7 +131,7 @@ func (s *Server) Start(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("listen explicit proxy %s: %w", s.cfg.ExplicitAddr, err)
 		}
-		s.logger.Info("explicit HTTP/HTTPS MITM proxy listening", "addr", ln.Addr().String())
+		s.logger.Info("explicit HTTP/HTTPS TLS 1.3 MITM proxy listening", "addr", ln.Addr().String())
 		go func() {
 			if err := s.explicitSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				s.logger.Error("explicit proxy stopped", "err", err)
@@ -144,7 +175,6 @@ func (s *Server) Close() error {
 
 // ServeHTTP handles both explicit HTTP proxy requests and HTTPS CONNECT tunnels.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Convenience endpoint: allow downloading the School Root CA directly from the proxy.
 	if r.Method == http.MethodGet && r.URL.Host == "" && r.URL.Path == "/ca.crt" {
 		w.Header().Set("Content-Type", "application/x-x509-ca-cert")
 		w.Header().Set("Content-Disposition", `attachment; filename="moderator-ca.crt"`)
@@ -180,6 +210,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	domain := blocklist.NormalizeDomain(host)
 	clientIP := clientIPFromAddr(r.RemoteAddr)
+	studentID, studentEmail := s.resolveStudent(clientIP, r)
 
 	// Stage 1: Blacklist fast-drop BEFORE TLS handshake or upstream dial.
 	if blocked, matched, src := s.lists.CheckBlacklist(domain, "https://"+domain+"/"); blocked {
@@ -191,7 +222,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			Confidence: 1.0,
 			Scope:      "domain",
 		}
-		s.engine.RecordAudit(r.Context(), clientIP, http.MethodConnect, domain, "https://"+domain+"/", res, time.Since(start))
+		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, http.MethodConnect, domain, "https://"+domain+"/", res, time.Since(start))
 		http.Error(w, "Blocked by Moderator ("+res.Reason+")", http.StatusForbidden)
 		return
 	}
@@ -211,14 +242,13 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = clientConn.Close()
 	}()
 
-	// Acknowledge tunnel establishment.
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
 
 	// TLS Bypass check: pinned cert domains (OCSP, MDM, school SSO) tunnel untouched.
 	if s.lists.CheckBypass(domain) {
-		s.engine.RecordAudit(r.Context(), clientIP, http.MethodConnect, domain, "https://"+domain+"/", policy.Result{
+		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, http.MethodConnect, domain, "https://"+domain+"/", policy.Result{
 			Action:   policy.ActionAllow,
 			Source:   "bypass",
 			Category: "tls-bypass",
@@ -228,45 +258,109 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Perform TLS MITM with dynamically minted leaf certificate for host.
-	s.serveMITMConn(clientConn, host, targetAddr, clientIP)
+	// Perform strict far-end TLS 1.3 verification + cert mirroring + streaming MITM.
+	s.serveMITMConn(clientConn, host, targetAddr, clientIP, studentID, studentEmail)
 }
 
-func (s *Server) serveMITMConn(clientConn net.Conn, host, targetAddr, clientIP string) {
-	tlsConn := tls.Server(clientConn, s.authority.TLSConfig(host))
-	if err := tlsConn.Handshake(); err != nil {
+// verifyUpstreamCertificate connects to the real far-end origin over TLS 1.2/1.3,
+// strictly validates its certificate chain against trusted roots, and returns
+// its leaf x509.Certificate so Moderator can mirror its exact SANs and validity.
+func (s *Server) verifyUpstreamCertificate(host, targetAddr string) (*x509.Certificate, error) {
+	var baseTLS *tls.Config
+	if s.transport != nil && s.transport.TLSClientConfig != nil {
+		baseTLS = s.transport.TLSClientConfig.Clone()
+	} else {
+		sysRoots, _ := x509.SystemCertPool()
+		baseTLS = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			MaxVersion:         tls.VersionTLS13,
+			RootCAs:            sysRoots,
+			InsecureSkipVerify: !s.cfg.StrictUpstreamTLS,
+		}
+	}
+	baseTLS.ServerName = host
+	if baseTLS.MinVersion == 0 {
+		baseTLS.MinVersion = tls.VersionTLS12
+	}
+	if baseTLS.MaxVersion == 0 {
+		baseTLS.MaxVersion = tls.VersionTLS13
+	}
+
+	dialer := &net.Dialer{Timeout: 8 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", targetAddr, baseTLS)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return nil, errors.New("upstream server presented no TLS certificate")
+	}
+	return state.PeerCertificates[0], nil
+}
+
+func (s *Server) serveMITMConn(clientConn net.Conn, host, targetAddr, clientIP string, studentID int64, studentEmail string) {
+	start := time.Now()
+	domain := blocklist.NormalizeDomain(host)
+
+	// Step 1: Strictly verify the far-end origin certificate BEFORE minting a School CA leaf!
+	// Never mask an expired, self-signed, or spoofed far-end certificate behind the trusted School CA.
+	upstreamLeaf, err := s.verifyUpstreamCertificate(host, targetAddr)
+	if err != nil {
+		s.logger.Warn("far-end TLS verification failed; refusing to MITM untrusted origin",
+			"host", host, "target", targetAddr, "err", err)
+		s.engine.RecordAuditForStudent(context.Background(), clientIP, studentID, studentEmail, "TLS-VERIFY", domain, "https://"+domain+"/", policy.Result{
+			Action:   policy.ActionBlock,
+			Source:   "tls_verify_failed",
+			Category: "security",
+			Reason:   fmt.Sprintf("Far-end TLS certificate verification failed: %v", err),
+		}, time.Since(start))
 		return
 	}
-	defer tlsConn.Close()
 
-	br := bufio.NewReader(tlsConn)
-	for {
-		_ = tlsConn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		req, err := http.ReadRequest(br)
-		if err != nil {
-			return
+	// Step 2: TLS 1.3 handshake with the client using a leaf cert mirroring the far-end cert's SANs & validity.
+	tlsConn := tls.Server(clientConn, s.authority.TLSConfigForUpstream(host, upstreamLeaf))
+	_ = tlsConn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := tlsConn.Handshake(); err != nil {
+		errMsg := err.Error()
+		if strings.Contains(errMsg, "bad certificate") || strings.Contains(errMsg, "unknown certificate") || strings.Contains(errMsg, "certificate unknown") {
+			s.logger.Warn("client rejected MITM cert (suspected certificate pinning — consider adding to TLS Bypass)",
+				"host", host, "client_ip", clientIP, "err", err)
+			s.engine.RecordAuditForStudent(context.Background(), clientIP, studentID, studentEmail, "TLS-PINNING", domain, "https://"+domain+"/", policy.Result{
+				Action:   policy.ActionBlock,
+				Source:   "tls_pinning",
+				Category: "tls-bypass-candidate",
+				Reason:   fmt.Sprintf("Client rejected inspection certificate (likely cert pinning); add %s to TLS Bypass if trusted", domain),
+			}, time.Since(start))
 		}
-		req.RemoteAddr = clientIP
-		if req.Host == "" {
-			req.Host = targetAddr
-		}
-
-		// Wrap tlsConn as a minimal ResponseWriter for the decrypted HTTP/1.1 request.
-		rw := newConnResponseWriter(tlsConn, req)
-		s.handleInspectedHTTP(rw, req, "https", req.Host)
-		_ = req.Body.Close()
-		if err := rw.finish(); err != nil {
-			return
-		}
-		if req.Close || strings.EqualFold(req.Header.Get("Connection"), "close") {
-			return
-		}
+		_ = tlsConn.Close()
+		return
 	}
+	_ = tlsConn.SetDeadline(time.Time{})
+
+	// Step 3: Serve the decrypted TLS 1.3 stream through Go's full stdlib http.Server
+	// via a mutex-free channel oneShotListener (true streaming, range requests, WebSockets!).
+	ln := newOneShotListener(tlsConn)
+	mitmSrv := &http.Server{
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			req.RemoteAddr = clientIP
+			if req.Host == "" {
+				req.Host = targetAddr
+			}
+			s.handleInspectedHTTP(w, req, "https", req.Host)
+		}),
+	}
+	_ = mitmSrv.Serve(ln)
 }
 
 func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, scheme, hostHeader string) {
 	start := time.Now()
 	clientIP := clientIPFromAddr(r.RemoteAddr)
+	studentID, studentEmail := s.resolveStudent(clientIP, r)
+
 	hostOnly := hostHeader
 	if h, _, err := net.SplitHostPort(hostHeader); err == nil {
 		hostOnly = h
@@ -278,18 +372,18 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	pre := s.engine.PreCheck(r.Context(), domain, fullURL)
 	switch pre.Action {
 	case policy.ActionBlock:
-		s.engine.RecordAudit(r.Context(), clientIP, r.Method, domain, fullURL, pre, time.Since(start))
+		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, fullURL, pre, time.Since(start))
 		s.writeBlockResponse(w, fullURL, domain, pre)
 		return
 
 	case policy.ActionAllow:
-		s.engine.RecordAudit(r.Context(), clientIP, r.Method, domain, fullURL, pre, time.Since(start))
+		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, fullURL, pre, time.Since(start))
 		s.forwardDirect(w, r, scheme, hostHeader)
 		return
 	}
 
-	// Smart subresource fast-path: non-blacklisted CSS/JS/img/font assets loaded
-	// by an already-allowed parent page don't trigger redundant LLM evaluations.
+	// Smart subresource fast-path: non-blacklisted CSS/JS/img/font/media assets loaded
+	// by an already-allowed parent page stream directly without redundant AI calls.
 	if s.cfg.AllowSubresFromParent && isLikelySubresource(r) {
 		if ref := r.Header.Get("Referer"); ref != "" && s.engine.IsURLAllowedCached(r.Context(), ref) {
 			s.forwardDirect(w, r, scheme, hostHeader)
@@ -297,7 +391,7 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 		}
 	}
 
-	// Stage 4: Fetch upstream response and inspect page content with the AI agent!
+	// Stage 4: Fetch upstream response and inspect page content with the AI agent.
 	outReq, err := s.cloneUpstreamRequest(r, scheme, hostHeader, true)
 	if err != nil {
 		http.Error(w, "Bad gateway request", http.StatusBadGateway)
@@ -312,7 +406,7 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 
 	// Pass redirects through so the browser navigates to the destination URL (which will be checked).
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
-		copyHeaders(w.Header(), resp.Header)
+		s.copyResponseHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
 		return
@@ -341,15 +435,15 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	ct := resp.Header.Get("Content-Type")
 	snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.aiCfg.MaxContentChars)
 	res := s.engine.EvaluateWithAI(r.Context(), snap)
-	s.engine.RecordAudit(r.Context(), clientIP, r.Method, domain, fullURL, res, time.Since(start))
+	s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, fullURL, res, time.Since(start))
 
 	if res.Action != policy.ActionAllow {
 		s.writeBlockResponse(w, fullURL, domain, res)
 		return
 	}
 
-	// Page ALLOWED by AI -> forward original headers, buffered bytes, and any remaining body untouched!
-	copyHeaders(w.Header(), resp.Header)
+	// Page ALLOWED by AI -> stream buffered bytes + remaining upstream body directly!
+	s.copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Set("X-Moderator-Verdict", "allow")
 	w.Header().Set("X-Moderator-Category", res.Category)
 	w.WriteHeader(resp.StatusCode)
@@ -360,6 +454,11 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 }
 
 func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, hostHeader string) {
+	// Support WebSocket upgrades transparently over TLS MITM.
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		s.forwardWebSocket(w, r, scheme, hostHeader)
+		return
+	}
 	outReq, err := s.cloneUpstreamRequest(r, scheme, hostHeader, false)
 	if err != nil {
 		http.Error(w, "Bad gateway request", http.StatusBadGateway)
@@ -371,9 +470,58 @@ func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, h
 		return
 	}
 	defer resp.Body.Close()
-	copyHeaders(w.Header(), resp.Header)
+	s.copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func (s *Server) forwardWebSocket(w http.ResponseWriter, r *http.Request, scheme, hostHeader string) {
+	targetAddr := hostHeader
+	if !strings.Contains(targetAddr, ":") {
+		if scheme == "https" {
+			targetAddr += ":443"
+		} else {
+			targetAddr += ":80"
+		}
+	}
+	var upstream net.Conn
+	var err error
+	if scheme == "https" {
+		hostOnly, _, _ := net.SplitHostPort(targetAddr)
+		tlsCfg := s.transport.TLSClientConfig.Clone()
+		tlsCfg.ServerName = hostOnly
+		upstream, err = tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", targetAddr, tlsCfg)
+	} else {
+		upstream, err = net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	}
+	if err != nil {
+		http.Error(w, "WebSocket upstream error", http.StatusBadGateway)
+		return
+	}
+	defer upstream.Close()
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, brw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer clientConn.Close()
+
+	if err := r.Write(upstream); err != nil {
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = io.Copy(upstream, brw)
+	})
+	wg.Go(func() {
+		_, _ = io.Copy(clientConn, upstream)
+	})
+	wg.Wait()
 }
 
 func (s *Server) cloneUpstreamRequest(r *http.Request, scheme, hostHeader string, forInspection bool) (*http.Request, error) {
@@ -388,10 +536,24 @@ func (s *Server) cloneUpstreamRequest(r *http.Request, scheme, hostHeader string
 	outReq.Host = hostHeader
 	removeHopByHopHeaders(outReq.Header)
 	if forInspection {
-		// Request uncompressed or gzip so HTML extraction works without brotli/zstd decoding.
 		outReq.Header.Set("Accept-Encoding", "gzip, identity")
 	}
 	return outReq, nil
+}
+
+func (s *Server) copyResponseHeaders(dst, src http.Header) {
+	for k, vv := range src {
+		if isHopByHop(k) {
+			continue
+		}
+		// Strip Alt-Svc so browsers don't silently upgrade to UDP/443 QUIC and bypass TCP inspection.
+		if s.cfg.StripAltSvc && strings.EqualFold(k, "Alt-Svc") {
+			continue
+		}
+		for _, v := range vv {
+			dst.Add(k, v)
+		}
+	}
 }
 
 func (s *Server) writeBlockResponse(w http.ResponseWriter, rawURL, domain string, res policy.Result) {
@@ -433,26 +595,15 @@ func isLikelySubresource(r *http.Request) bool {
 	switch dest {
 	case "document", "iframe", "frame", "object", "embed":
 		return false
-	case "style", "script", "image", "font", "manifest", "audio", "track":
+	case "style", "script", "image", "font", "manifest", "audio", "video", "track":
 		return true
 	}
 	ext := strings.ToLower(path.Ext(r.URL.Path))
 	switch ext {
-	case ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".map":
+	case ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".map", ".mp4", ".webm", ".m4s", ".ts":
 		return true
 	}
 	return false
-}
-
-func copyHeaders(dst, src http.Header) {
-	for k, vv := range src {
-		if isHopByHop(k) {
-			continue
-		}
-		for _, v := range vv {
-			dst.Add(k, v)
-		}
-	}
 }
 
 func removeHopByHopHeaders(h http.Header) {
@@ -480,57 +631,59 @@ func clientIPFromAddr(addr string) string {
 	return addr
 }
 
-// connResponseWriter writes a single HTTP/1.1 response directly onto a hijacked TLS connection.
-type connResponseWriter struct {
-	conn        net.Conn
-	req         *http.Request
-	header      http.Header
-	statusCode  int
-	wroteHeader bool
-	buf         bytes.Buffer
+// oneShotListener yields a single hijacked/TPROXY net.Conn to http.Server using
+// channels (zero mutexes), waiting until the connection closes before ending Serve
+// so keep-alive, streaming, and WebSockets run cleanly to completion.
+type oneShotListener struct {
+	connCh   chan net.Conn
+	doneCh   chan struct{}
+	addr     net.Addr
+	closeOnce sync.Once
 }
 
-func newConnResponseWriter(conn net.Conn, req *http.Request) *connResponseWriter {
-	return &connResponseWriter{
-		conn:   conn,
-		req:    req,
-		header: make(http.Header),
-	}
+type trackedConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
 }
 
-func (c *connResponseWriter) Header() http.Header {
-	return c.header
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.onClose)
+	return err
 }
 
-func (c *connResponseWriter) WriteHeader(code int) {
-	if c.wroteHeader {
-		return
+func newOneShotListener(conn net.Conn) *oneShotListener {
+	doneCh := make(chan struct{})
+	l := &oneShotListener{
+		connCh: make(chan net.Conn, 1),
+		doneCh: doneCh,
+		addr:   conn.LocalAddr(),
 	}
-	c.statusCode = code
-	c.wroteHeader = true
+	l.connCh <- &trackedConn{
+		Conn: conn,
+		onClose: func() {
+			l.closeOnce.Do(func() { close(l.doneCh) })
+		},
+	}
+	close(l.connCh)
+	return l
 }
 
-func (c *connResponseWriter) Write(p []byte) (int, error) {
-	if !c.wroteHeader {
-		c.WriteHeader(http.StatusOK)
+func (l *oneShotListener) Accept() (net.Conn, error) {
+	conn, ok := <-l.connCh
+	if ok {
+		return conn, nil
 	}
-	return c.buf.Write(p)
+	<-l.doneCh
+	return nil, net.ErrClosed
 }
 
-func (c *connResponseWriter) finish() error {
-	if !c.wroteHeader {
-		c.statusCode = http.StatusOK
-	}
-	resp := &http.Response{
-		StatusCode:    c.statusCode,
-		ProtoMajor:    1,
-		ProtoMinor:    1,
-		Header:        c.header,
-		Body:          io.NopCloser(bytes.NewReader(c.buf.Bytes())),
-		ContentLength: int64(c.buf.Len()),
-		Request:       c.req,
-	}
-	resp.Header.Del("Transfer-Encoding")
-	resp.Header.Set("Content-Length", fmt.Sprintf("%d", c.buf.Len()))
-	return resp.Write(c.conn)
+func (l *oneShotListener) Close() error {
+	l.closeOnce.Do(func() { close(l.doneCh) })
+	return nil
+}
+
+func (l *oneShotListener) Addr() net.Addr {
+	return l.addr
 }

@@ -24,12 +24,13 @@ import (
 var bpfELF []byte
 
 const (
-	statXDPTotal     uint32 = 0
-	statXDPDropped   uint32 = 1
-	statTCTotal      uint32 = 2
-	statTCDropped    uint32 = 3
-	statTCBypassed   uint32 = 4
-	statTCRedirected uint32 = 5
+	statXDPTotal       uint32 = 0
+	statXDPDropped     uint32 = 1
+	statTCTotal        uint32 = 2
+	statTCDropped      uint32 = 3
+	statTCBypassed     uint32 = 4
+	statTCRedirected   uint32 = 5
+	statTCQUICDropped  uint32 = 6
 )
 
 // Atomic state bitmask manipulated with Go 1.23+ atomic.Uint32.Or / .And.
@@ -45,6 +46,8 @@ type bpfConfig struct {
 	HTTPSPort      uint16
 	EnableRedirect uint32
 	EmitEvents     uint32
+	BlockQUIC      uint32
+	Pad            uint32
 }
 
 type FlowEvent struct {
@@ -65,9 +68,10 @@ type Stats struct {
 	XDPDropped   uint64 `json:"xdp_dropped"`
 	TCTotal      uint64 `json:"tc_total"`
 	TCDropped    uint64 `json:"tc_dropped"`
-	TCBypassed   uint64 `json:"tc_bypassed"`
-	TCRedirected uint64 `json:"tc_redirected"`
-	Error        string `json:"error,omitempty"`
+	TCBypassed    uint64 `json:"tc_bypassed"`
+	TCRedirected  uint64 `json:"tc_redirected"`
+	TCQUICDropped uint64 `json:"tc_quic_dropped"`
+	Error         string `json:"error,omitempty"`
 }
 
 // bpfMapRefs is published atomically via atomic.Pointer so hot-path IP map
@@ -207,12 +211,17 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 	if mark == 0 {
 		mark = 1
 	}
+	blockQUIC := uint32(0)
+	if c.cfg.BlockQUIC {
+		blockQUIC = 1
+	}
 	bcfg := bpfConfig{
 		ProxyMark:      mark,
 		HTTPPort:       80,
 		HTTPSPort:      443,
 		EnableRedirect: 1,
 		EmitEvents:     1,
+		BlockQUIC:      blockQUIC,
 	}
 	zero := uint32(0)
 	if err := configMap.Put(&zero, &bcfg); err != nil {
@@ -390,6 +399,7 @@ func (c *Controller) Stats() Stats {
 	out.TCDropped = readPerCPUSum(refs.statsMap, statTCDropped)
 	out.TCBypassed = readPerCPUSum(refs.statsMap, statTCBypassed)
 	out.TCRedirected = readPerCPUSum(refs.statsMap, statTCRedirected)
+	out.TCQUICDropped = readPerCPUSum(refs.statsMap, statTCQUICDropped)
 	return out
 }
 

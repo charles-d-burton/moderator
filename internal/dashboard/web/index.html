@@ -3,114 +3,117 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Moderator — School Network AI Filter</title>
+<title>Moderator — Teacher &amp; Admin Portal</title>
 <link rel="icon" type="image/png" href="/logo.png">
 <style>
   :root {
-    --bg: #0b1120;
-    --panel: #111827;
-    --panel-2: #0f172a;
-    --border: #1e293b;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
-    --cyan: #06b6d4;
-    --emerald: #10b981;
-    --red: #ef4444;
-    --amber: #f59e0b;
+    --bg: #0b1120; --panel: #111827; --panel-2: #0f172a; --border: #1e293b;
+    --text: #e2e8f0; --muted: #94a3b8; --cyan: #06b6d4; --emerald: #10b981;
+    --red: #ef4444; --amber: #f59e0b;
   }
   * { box-sizing: border-box; }
-  body {
-    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: var(--bg); color: var(--text); min-height: 100vh;
-  }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
   header {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 0.9rem 1.5rem; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+    padding: 0.85rem 1.5rem; background: var(--panel); border-bottom: 1px solid var(--border);
     position: sticky; top: 0; z-index: 10;
   }
-  .brand { display: flex; align-items: center; gap: 0.8rem; }
-  .brand img { width: 40px; height: 40px; border-radius: 10px; }
-  .brand h1 { margin: 0; font-size: 1.2rem; letter-spacing: 0.01em; }
-  .brand span { font-size: 0.78rem; color: var(--muted); display: block; }
-  nav { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 0.75rem; }
+  .brand img { width: 38px; height: 38px; border-radius: 9px; }
+  .brand h1 { margin: 0; font-size: 1.15rem; }
+  .brand span { font-size: 0.76rem; color: var(--muted); display: block; }
+  nav { display: flex; gap: 0.35rem; flex-wrap: wrap; align-items: center; }
   nav button {
     background: transparent; color: var(--muted); border: 1px solid transparent;
-    padding: 0.45rem 0.9rem; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.88rem;
+    padding: 0.42rem 0.8rem; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.84rem;
   }
-  nav button.active {
-    background: rgba(6,182,212,0.14); color: #67e8f9; border-color: rgba(6,182,212,0.35);
-  }
-  main { max-width: 1220px; margin: 1.5rem auto; padding: 0 1.25rem 3rem; }
+  nav button.active { background: rgba(6,182,212,0.14); color: #67e8f9; border-color: rgba(6,182,212,0.35); }
+  .userbox { display: flex; align-items: center; gap: 0.6rem; font-size: 0.82rem; color: var(--muted); }
+  main { max-width: 1260px; margin: 1.4rem auto; padding: 0 1.25rem 3rem; }
   .tab { display: none; }
   .tab.active { display: block; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
-  .stat {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 1.1rem;
-  }
-  .stat label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-  .stat .val { font-size: 1.75rem; font-weight: 800; margin-top: 0.35rem; }
-  .stat .sub { font-size: 0.8rem; color: var(--muted); margin-top: 0.25rem; }
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    padding: 1.25rem; margin-bottom: 1.25rem;
-  }
-  .card h2 { margin: 0 0 0.85rem; font-size: 1.05rem; color: #f8fafc; }
-  .row { display: flex; gap: 0.65rem; flex-wrap: wrap; align-items: center; }
+  .admin-only { display: none; }
+  body.is-admin .admin-only { display: inline-flex; }
+  body.is-admin section.admin-only, body.is-admin div.admin-only { display: block; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.9rem; margin-bottom: 1.35rem; }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 1rem; }
+  .stat label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .stat .val { font-size: 1.65rem; font-weight: 800; margin-top: 0.3rem; }
+  .stat .sub { font-size: 0.78rem; color: var(--muted); margin-top: 0.2rem; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 1.2rem; margin-bottom: 1.2rem; }
+  .card h2 { margin: 0 0 0.8rem; font-size: 1.02rem; color: #f8fafc; }
+  .row { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; }
   input, select, textarea {
     background: var(--panel-2); color: var(--text); border: 1px solid #334155;
-    border-radius: 8px; padding: 0.55rem 0.75rem; font-size: 0.9rem; font-family: inherit;
+    border-radius: 8px; padding: 0.52rem 0.72rem; font-size: 0.88rem; font-family: inherit;
   }
-  input[type=text], input[type=url], input[type=password] { min-width: 220px; }
-  textarea { width: 100%; min-height: 85px; }
+  input[type=text], input[type=url], input[type=email], input[type=password] { min-width: 190px; }
+  textarea { width: 100%; min-height: 80px; }
   .btn {
     background: linear-gradient(135deg, var(--cyan), var(--emerald)); color: #042f2e;
-    border: none; border-radius: 8px; padding: 0.55rem 1rem; font-weight: 700; cursor: pointer;
-    text-decoration: none; display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.88rem;
+    border: none; border-radius: 8px; padding: 0.5rem 0.95rem; font-weight: 700; cursor: pointer;
+    text-decoration: none; display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.85rem;
   }
   .btn.sec { background: #1e293b; color: var(--text); border: 1px solid #334155; }
   .btn.danger { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
-  .btn.sm { padding: 0.3rem 0.65rem; font-size: 0.78rem; }
-  table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-  th, td { text-align: left; padding: 0.65rem 0.6rem; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
-  .pill {
-    display: inline-block; padding: 0.16rem 0.55rem; border-radius: 999px; font-size: 0.74rem; font-weight: 700;
-  }
+  .btn.sm { padding: 0.28rem 0.6rem; font-size: 0.76rem; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 0.6rem 0.55rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  .pill { display: inline-block; padding: 0.15rem 0.52rem; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
   .pill.allow { background: rgba(16,185,129,0.18); color: #6ee7b7; }
   .pill.block { background: rgba(239,68,68,0.18); color: #fca5a5; }
   .pill.pending { background: rgba(245,158,11,0.18); color: #fcd34d; }
   .pill.info { background: rgba(6,182,212,0.18); color: #67e8f9; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; word-break: break-all; }
-  pre {
-    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
-    padding: 0.9rem; overflow-x: auto; font-size: 0.82rem; color: #cbd5e1;
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; word-break: break-all; }
+  .cat-header {
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px;
+    padding: 0.6rem 0.9rem; margin: 0.9rem 0 0.45rem;
   }
+  .switch { position: relative; display: inline-block; width: 42px; height: 22px; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; cursor: pointer; inset: 0; background: #334155; border-radius: 22px; transition: 0.2s;
+  }
+  .slider:before {
+    position: absolute; content: ""; height: 16px; width: 16px; left: 3px; bottom: 3px;
+    background: white; border-radius: 50%; transition: 0.2s;
+  }
+  input:checked + .slider { background: var(--emerald); }
+  input:checked + .slider:before { transform: translateX(20px); }
+  pre { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 0.85rem; overflow-x: auto; font-size: 0.8rem; color: #cbd5e1; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <img src="/logo.png" alt="Moderator Logo">
+    <img src="/logo.png" alt="Moderator">
     <div>
       <h1>Moderator</h1>
-      <span>Go + eBPF + AI School Content Filter</span>
+      <span id="roleBanner">School Content Filter</span>
     </div>
   </div>
   <nav id="nav">
     <button class="active" data-tab="overview">Overview</button>
+    <button data-tab="classrooms">Classrooms</button>
     <button data-tab="reviews">Review Queue <span id="revBadge"></span></button>
-    <button data-tab="audit">Audit Log</button>
+    <button data-tab="audit">Student Activity</button>
     <button data-tab="lists">Lists</button>
-    <button data-tab="feeds">Hagezi Feeds</button>
-    <button data-tab="settings">AI &amp; CA Setup</button>
+    <button class="admin-only" data-tab="feeds">Blocklist Categories</button>
+    <button class="admin-only" data-tab="users">Users &amp; SSO</button>
+    <button class="admin-only" data-tab="settings">AI &amp; CA Setup</button>
   </nav>
+  <div class="userbox">
+    <span id="userLabel"></span>
+    <button class="btn sec sm" id="logoutBtn" onclick="logout()">Sign Out</button>
+  </div>
 </header>
 
 <main>
   <!-- OVERVIEW -->
   <section id="tab-overview" class="tab active">
     <div class="grid" id="statGrid"></div>
-
     <div class="card">
       <h2>Live URL Policy Simulator</h2>
       <p style="color:var(--muted);margin-top:0">Test how Moderator evaluates any URL right now (1. Blacklist &rarr; 2. Whitelist &rarr; 3. Cache &rarr; 4. AI Page Inspection).</p>
@@ -118,12 +121,51 @@
         <input id="simUrl" type="url" placeholder="https://arxiv.org/abs/1706.03762" style="flex:1">
         <button class="btn" onclick="runSim()">Inspect URL</button>
       </div>
-      <div id="simOut" style="margin-top:1rem"></div>
+      <div id="simOut" style="margin-top:0.9rem"></div>
+    </div>
+    <div class="card">
+      <h2>eBPF Kernel Fast-Path &amp; TLS 1.3 MITM Status</h2>
+      <div id="ebpfBox" class="mono" style="color:var(--muted)">Loading...</div>
+    </div>
+  </section>
+
+  <!-- CLASSROOMS & GOOGLE CLASSROOM -->
+  <section id="tab-classrooms" class="tab">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:0.75rem">
+        <div>
+          <h2 style="margin:0">Classrooms &amp; Google Classroom Sync</h2>
+          <span style="color:var(--muted);font-size:0.84rem">Teachers see only students enrolled in their classrooms; Administrators see all classrooms district-wide.</span>
+        </div>
+        <button class="btn" onclick="syncGoogleClassroom()">Sync Google Classroom</button>
+      </div>
+      <div id="gcStatus" style="color:var(--emerald);font-size:0.86rem;margin-bottom:0.8rem"></div>
+
+      <div class="row" style="margin-bottom:1rem">
+        <input id="className" type="text" placeholder="Classroom Name (e.g. AP Biology)">
+        <input id="classSection" type="text" placeholder="Section (e.g. Period 3)">
+        <button class="btn sec" onclick="createClassroom()">+ Add Classroom</button>
+      </div>
+
+      <table>
+        <thead><tr><th>Classroom</th><th>Section</th><th>Source</th><th>Students</th><th>Action</th></tr></thead>
+        <tbody id="classroomsBody"></tbody>
+      </table>
     </div>
 
     <div class="card">
-      <h2>eBPF Kernel Fast-Path Status</h2>
-      <div id="ebpfBox" class="mono" style="color:var(--muted)">Loading...</div>
+      <h2>Enrolled Students &amp; Device IP Attribution</h2>
+      <div class="row" style="margin-bottom:0.9rem">
+        <select id="stuClass"></select>
+        <input id="stuEmail" type="email" placeholder="student@school.edu">
+        <input id="stuName" type="text" placeholder="Student Full Name">
+        <input id="stuIP" type="text" placeholder="Device IP (e.g. 10.0.1.42)">
+        <button class="btn" onclick="addStudent()">Enroll / Bind IP</button>
+      </div>
+      <table>
+        <thead><tr><th>Name</th><th>Email</th><th>Device IP</th><th>Activity</th></tr></thead>
+        <tbody id="studentsBody"></tbody>
+      </table>
     </div>
   </section>
 
@@ -135,18 +177,19 @@
         <button class="btn sec sm" onclick="loadReviews()">Refresh</button>
       </div>
       <table>
-        <thead><tr><th>Time</th><th>URL</th><th>Student Note</th><th>Status</th><th>Teacher Action</th></tr></thead>
+        <thead><tr><th>Time</th><th>Student</th><th>URL</th><th>Student Note</th><th>Status</th><th>Action</th></tr></thead>
         <tbody id="reviewsBody"></tbody>
       </table>
     </div>
   </section>
 
-  <!-- AUDIT -->
+  <!-- AUDIT / STUDENT ACTIVITY -->
   <section id="tab-audit" class="tab">
     <div class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:0.9rem">
-        <h2 style="margin:0">Inspection Audit Log</h2>
+        <h2 style="margin:0">Student Browsing &amp; Inspection Activity</h2>
         <div class="row">
+          <select id="auditStudent" onchange="loadAudit()"><option value="">All Visible Students</option></select>
           <select id="auditAction" onchange="loadAudit()">
             <option value="">All Actions</option>
             <option value="block">Blocked</option>
@@ -158,13 +201,14 @@
             <option value="blacklist">Blacklist</option>
             <option value="dns_blacklist">DNS Blacklist</option>
             <option value="whitelist">Whitelist</option>
-            <option value="teacher_override">Teacher Override</option>
+            <option value="tls_verify_failed">TLS Cert Error</option>
+            <option value="tls_pinning">Cert Pinning</option>
           </select>
-          <input id="auditQuery" type="text" placeholder="Search domain or reason..." oninput="loadAudit()">
+          <input id="auditQuery" type="text" placeholder="Search domain, student, reason..." oninput="loadAudit()">
         </div>
       </div>
       <table>
-        <thead><tr><th>Time</th><th>Decision</th><th>Source</th><th>URL</th><th>Reason</th><th>Override</th></tr></thead>
+        <thead><tr><th>Time</th><th>Student / IP</th><th>Decision</th><th>Source</th><th>URL</th><th>Reason</th><th>Override</th></tr></thead>
         <tbody id="auditBody"></tbody>
       </table>
     </div>
@@ -172,8 +216,8 @@
 
   <!-- LISTS -->
   <section id="tab-lists" class="tab">
-    <div class="card">
-      <h2>Add Custom Whitelist / Blacklist / TLS-Bypass Rule</h2>
+    <div class="card admin-only">
+      <h2>Add Global Whitelist / Blacklist / TLS-Bypass Rule</h2>
       <div class="row">
         <select id="ruleType">
           <option value="whitelist">Whitelist (Allow)</option>
@@ -181,35 +225,76 @@
           <option value="bypass">TLS Bypass (Skip MITM)</option>
         </select>
         <input id="rulePattern" type="text" placeholder="khanacademy.org or example.com/science/" style="flex:1">
-        <input id="ruleNotes" type="text" placeholder="Notes (e.g. AP Biology unit)">
+        <input id="ruleNotes" type="text" placeholder="Notes">
         <button class="btn" onclick="addRule()">Add Rule</button>
       </div>
     </div>
     <div class="card">
-      <h2>Configured Rules</h2>
+      <h2>Active Global Rules</h2>
       <table>
-        <thead><tr><th>List</th><th>Pattern</th><th>Match</th><th>Notes</th><th>Action</th></tr></thead>
+        <thead><tr><th>List</th><th>Pattern</th><th>Match</th><th>Notes</th><th class="admin-only">Action</th></tr></thead>
         <tbody id="rulesBody"></tbody>
       </table>
     </div>
   </section>
 
-  <!-- FEEDS -->
+  <!-- SELECTABLE CATEGORIZED BLOCKLISTS (ADMIN) -->
   <section id="tab-feeds" class="tab">
     <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:0.8rem">
-        <h2 style="margin:0">Hagezi &amp; External DNS Blocklist Feeds</h2>
-        <button class="btn" onclick="syncFeeds()">Sync Feeds Now</button>
+      <div class="row" style="justify-content:space-between;margin-bottom:0.75rem">
+        <div>
+          <h2 style="margin:0">Selectable Blocklists by Category (Auto-Updated)</h2>
+          <span id="feedSummary" style="color:var(--muted);font-size:0.85rem"></span>
+        </div>
+        <button class="btn" onclick="syncFeeds()">Sync Enabled Lists Now</button>
       </div>
-      <p id="feedSummary" style="color:var(--muted)"></p>
+      <div id="feedsCatalog"></div>
+    </div>
+    <div class="card">
+      <h2>Add Custom Blocklist Feed URL</h2>
+      <div class="row">
+        <input id="feedName" type="text" placeholder="custom-school-list">
+        <select id="feedCat">
+          <option value="security">security</option>
+          <option value="ads_trackers">ads_trackers</option>
+          <option value="adult">adult</option>
+          <option value="gambling">gambling</option>
+          <option value="social">social</option>
+          <option value="piracy">piracy</option>
+          <option value="scams">scams</option>
+          <option value="custom">custom</option>
+        </select>
+        <input id="feedURL" type="url" placeholder="https://example.org/blocklist.txt" style="flex:1">
+        <button class="btn" onclick="addFeed()">Add Feed</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- USERS & SSO (ADMIN) -->
+  <section id="tab-users" class="tab">
+    <div class="card">
+      <h2>Create Local Teacher or Administrator Account</h2>
+      <div class="row">
+        <input id="usrEmail" type="email" placeholder="teacher@school.edu">
+        <input id="usrName" type="text" placeholder="Full Name">
+        <select id="usrRole">
+          <option value="teacher">Teacher (Classroom-Scoped)</option>
+          <option value="admin">Administrator (Global View)</option>
+        </select>
+        <input id="usrPass" type="password" placeholder="Password (min 8 chars)">
+        <button class="btn" onclick="createUser()">Save User</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Portal Users (Local + Okta / Entra ID / Google Workspace / OIDC)</h2>
       <table>
-        <thead><tr><th>Feed</th><th>Format</th><th>Enabled</th><th>Domains</th><th>Last Sync</th><th>Status</th></tr></thead>
-        <tbody id="feedsBody"></tbody>
+        <thead><tr><th>Email</th><th>Name</th><th>Role</th><th>Auth Provider</th><th>Action</th></tr></thead>
+        <tbody id="usersBody"></tbody>
       </table>
     </div>
   </section>
 
-  <!-- SETTINGS & CA -->
+  <!-- AI & CA SETUP (ADMIN) -->
   <section id="tab-settings" class="tab">
     <div class="card">
       <h2>Configurable AI Inspection Agent</h2>
@@ -226,21 +311,20 @@
         <label>Model <input id="aiModel" type="text" placeholder="llama3.2 / gpt-4o-mini"></label>
         <label>Endpoint <input id="aiEndpoint" type="text" placeholder="http://127.0.0.1:11434"></label>
         <label>Grade Level <input id="aiGrade" type="text" placeholder="K-12"></label>
-        <label>API Key (leave blank to keep) <input id="aiKey" type="password" placeholder="sk-..."></label>
+        <label>API Key <input id="aiKey" type="password" placeholder="leave blank to keep"></label>
       </div>
-      <label style="display:block;margin-bottom:0.4rem;color:var(--muted)">Additional School District Policy Instructions</label>
-      <textarea id="aiPrompt" placeholder="Example: Allow Scratch and Replit for computer science classes; block social forums unless directly educational."></textarea>
-      <div class="row" style="margin-top:0.8rem">
+      <textarea id="aiPrompt" placeholder="Additional district policy instructions..."></textarea>
+      <div class="row" style="margin-top:0.75rem">
         <button class="btn" onclick="saveAI()">Save AI Settings</button>
         <span id="aiStatus" style="color:var(--emerald)"></span>
       </div>
     </div>
 
     <div class="card">
-      <h2>School Root CA Certificate (TLS Inspection)</h2>
-      <p style="color:var(--muted)">Install this Root CA on student Windows, macOS, and Linux devices (via GPO, MDM, or script) so browsers trust page-level HTTPS inspection.</p>
+      <h2>School Root CA Certificate (TLS 1.3 Inspection)</h2>
+      <p style="color:var(--muted)">Install this Root CA via GPO/MDM so browsers trust TLS 1.3 page-level inspection while Moderator strictly verifies every far-end origin certificate.</p>
       <a class="btn" href="/ca.crt" download="moderator-ca.crt">Download moderator-ca.crt</a>
-      <pre># Windows (Admin PowerShell / GPO)
+      <pre># Windows (GPO / Admin PowerShell)
 certutil -addstore -f "Root" moderator-ca.crt
 
 # macOS (MDM / Terminal)
@@ -253,6 +337,8 @@ sudo cp moderator-ca.crt /usr/local/share/ca-certificates/moderator-ca.crt && su
 </main>
 
 <script>
+let CURRENT_USER = null;
+
 document.querySelectorAll("#nav button").forEach(btn => {
   btn.addEventListener("click", () => {
     document.querySelectorAll("#nav button").forEach(b => b.classList.remove("active"));
@@ -265,6 +351,10 @@ document.querySelectorAll("#nav button").forEach(btn => {
 
 async function api(url, opts) {
   const res = await fetch(url, opts);
+  if (res.status === 401) {
+    location.href = "/login.html";
+    throw new Error("unauthorized");
+  }
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
   return data;
@@ -274,25 +364,45 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 }
 
+async function logout() {
+  await fetch("/api/auth/logout", {method: "POST"});
+  location.href = "/login.html";
+}
+
+async function bootstrap() {
+  const me = await api("/api/auth/me");
+  CURRENT_USER = me.user;
+  const isAdmin = CURRENT_USER.role === "admin";
+  if (isAdmin) document.body.classList.add("is-admin");
+  document.getElementById("userLabel").innerHTML =
+    `<span class="pill ${isAdmin ? 'info' : 'allow'}">${esc(CURRENT_USER.role.toUpperCase())}</span> ${esc(CURRENT_USER.email)}`;
+  document.getElementById("roleBanner").textContent = isAdmin
+    ? "Global Administrator Console"
+    : "Teacher Classroom Console";
+  if (!me.auth_enabled) document.getElementById("logoutBtn").style.display = "none";
+  loadOverview();
+  loadStudentsDropdown();
+}
+
 async function loadOverview() {
   const d = await api("/api/overview");
   const st = d.stats;
   document.getElementById("revBadge").innerHTML = st.pending_reviews > 0 ? `<span class="pill pending">${st.pending_reviews}</span>` : "";
   const cards = [
-    ["Total Inspected", st.total_requests, `${d.active_connections} active tunnels`],
-    ["Blocked (Blacklist)", st.blocked_blacklist, `${d.feed_domains.toLocaleString()} Hagezi domains`],
-    ["Allowed (Whitelist)", st.allowed_whitelist, `${st.whitelist_rules} school rules`],
-    ["AI Allowed", st.ai_allowed, `Provider: ${d.ai_inspector}`],
-    ["AI Blocked", st.ai_blocked, `Grade: ${d.ai_grade_level}`],
-    ["Cache Hits", st.cache_hits, `${st.cached_verdicts} active verdicts (L1: ${d.live_counters.l1_cache_hit})`]
+    ["Inspected Requests", st.total_requests, `${d.active_connections} active tunnels`],
+    ["Blocked (Blacklist)", st.blocked_blacklist, `${d.feed_domains.toLocaleString()} active feed domains`],
+    ["AI Allowed / Blocked", `${st.ai_allowed} / ${st.ai_blocked}`, `${d.ai_inspector} (${d.ai_grade_level})`],
+    ["Classrooms & Students", `${st.classroom_count} / ${st.student_count}`, CURRENT_USER.role === "admin" ? "District-wide" : "Assigned to you"],
+    ["Pending Reviews", st.pending_reviews, `${st.whitelist_rules} whitelist rules`],
+    ["Cache Hits (L1/L2)", st.cache_hits, `L1 HashTrieMap: ${d.live_counters.l1_cache_hit}`]
   ];
   document.getElementById("statGrid").innerHTML = cards.map(([l,v,s]) =>
     `<div class="stat"><label>${esc(l)}</label><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`
   ).join("");
   const e = d.ebpf;
   document.getElementById("ebpfBox").innerHTML = e.active
-    ? `<span class="pill allow">ACTIVE</span> iface=${esc(e.interface)} xdp=${e.xdp_attached} tc=${e.tc_attached} | XDP pkts=${e.xdp_total} dropped=${e.xdp_dropped} | TC pkts=${e.tc_total} bypassed=${e.tc_bypassed} redirected=${e.tc_redirected}`
-    : `<span class="pill info">USERSPACE MODE</span> eBPF fast-path not attached (${esc(e.error || "disabled in config")}). Run on a Linux gateway with CAP_BPF + CAP_NET_ADMIN to enable XDP/TC acceleration.`;
+    ? `<span class="pill allow">ACTIVE</span> iface=${esc(e.interface)} xdp=${e.xdp_attached} tc=${e.tc_attached} | XDP dropped=${e.xdp_dropped} | TC bypassed=${e.tc_bypassed} redirected=${e.tc_redirected} quic_dropped=${e.tc_quic_dropped}`
+    : `<span class="pill info">USERSPACE MODE</span> TLS 1.3 strict far-end cert mirroring active. eBPF fast-path: ${esc(e.error || "disabled in config")}.`;
 }
 
 async function runSim() {
@@ -306,27 +416,111 @@ async function runSim() {
     const r = d.result;
     out.innerHTML = `<span class="pill ${r.action === 'allow' ? 'allow' : 'block'}">${esc(r.action.toUpperCase())}</span>
       <span class="pill info">${esc(r.source)} / ${esc(r.category)}</span>
-      <span style="color:var(--muted);margin-left:0.5rem">Confidence: ${(r.confidence*100).toFixed(0)}% • Scope: ${esc(r.scope)}</span>
-      <p style="margin:0.5rem 0 0">${esc(r.reason)}</p>`;
+      <p style="margin:0.45rem 0 0">${esc(r.reason)}</p>`;
   } catch (err) {
     out.innerHTML = `<span class="pill block">ERROR</span> ${esc(err.message)}`;
   }
 }
 
+async function loadClassrooms() {
+  const rooms = await api("/api/classrooms");
+  document.getElementById("classroomsBody").innerHTML = rooms.length ? rooms.map(c => `
+    <tr>
+      <td><strong>${esc(c.name)}</strong></td>
+      <td>${esc(c.section)}</td>
+      <td><span class="pill info">${esc(c.source)}</span></td>
+      <td>${c.student_count}</td>
+      <td><button class="btn sec sm" onclick="loadStudents(${c.id})">View Roster</button></td>
+    </tr>`).join("") : `<tr><td colspan="5" style="color:var(--muted)">No classrooms yet. Sync Google Classroom or create one above.</td></tr>`;
+
+  document.getElementById("stuClass").innerHTML = rooms.map(c =>
+    `<option value="${c.id}">${esc(c.name)} ${c.section ? '(' + esc(c.section) + ')' : ''}</option>`
+  ).join("");
+  loadStudents(0);
+}
+
+async function createClassroom() {
+  await api("/api/classrooms", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      name: document.getElementById("className").value,
+      section: document.getElementById("classSection").value
+    })
+  });
+  document.getElementById("className").value = "";
+  document.getElementById("classSection").value = "";
+  loadClassrooms(); loadOverview();
+}
+
+async function loadStudents(classroomID) {
+  const qs = classroomID ? `?classroom_id=${classroomID}` : "";
+  const rows = await api("/api/students" + qs);
+  document.getElementById("studentsBody").innerHTML = rows.length ? rows.map(s => `
+    <tr>
+      <td>${esc(s.full_name || s.email)}</td>
+      <td class="mono">${esc(s.email)}</td>
+      <td class="mono">${esc(s.device_ip || "(unbound)")}</td>
+      <td><button class="btn sec sm" onclick="viewStudentActivity(${s.id})">Inspect Activity</button></td>
+    </tr>`).join("") : `<tr><td colspan="4" style="color:var(--muted)">No students enrolled yet.</td></tr>`;
+}
+
+async function loadStudentsDropdown() {
+  const rows = await api("/api/students");
+  const sel = document.getElementById("auditStudent");
+  sel.innerHTML = `<option value="">All Visible Students</option>` + rows.map(s =>
+    `<option value="${s.id}">${esc(s.full_name || s.email)} (${esc(s.email)})</option>`
+  ).join("");
+}
+
+function viewStudentActivity(studentID) {
+  document.getElementById("auditStudent").value = String(studentID);
+  document.querySelector('#nav button[data-tab="audit"]').click();
+}
+
+async function addStudent() {
+  await api("/api/students", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      classroom_id: Number(document.getElementById("stuClass").value || 0),
+      email: document.getElementById("stuEmail").value,
+      full_name: document.getElementById("stuName").value,
+      device_ip: document.getElementById("stuIP").value
+    })
+  });
+  document.getElementById("stuEmail").value = "";
+  document.getElementById("stuName").value = "";
+  document.getElementById("stuIP").value = "";
+  loadClassrooms(); loadStudentsDropdown(); loadOverview();
+}
+
+async function syncGoogleClassroom() {
+  const st = document.getElementById("gcStatus");
+  st.textContent = "Syncing courses and rosters from Google Classroom...";
+  try {
+    const res = await api("/api/classroom/google/sync", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+    st.textContent = `Synced ${res.courses_synced} courses, ${res.students_synced} students, ${res.teachers_linked} teacher links.`;
+    loadClassrooms(); loadStudentsDropdown(); loadOverview();
+  } catch (err) {
+    st.textContent = "Google Classroom sync: " + err.message;
+  }
+}
+
 async function loadReviews() {
   const rows = await api("/api/reviews");
+  const isAdmin = CURRENT_USER.role === "admin";
   document.getElementById("reviewsBody").innerHTML = rows.length ? rows.map(r => `
     <tr>
       <td>${new Date(r.created_at).toLocaleString()}</td>
+      <td class="mono">${esc(r.student_email || r.client_ip)}</td>
       <td class="mono">${esc(r.url)}</td>
-      <td>${esc(r.student_note || "(no note)")}<div style="color:var(--muted);font-size:0.78rem">${esc(r.original_reason)}</div></td>
+      <td>${esc(r.student_note || "(no note)")}<div style="color:var(--muted);font-size:0.76rem">${esc(r.original_reason)}</div></td>
       <td><span class="pill ${r.status === 'pending' ? 'pending' : (r.status === 'rejected' ? 'block' : 'allow')}">${esc(r.status)}</span></td>
       <td>${r.status === 'pending' ? `
         <button class="btn sm" onclick="resolveReview(${r.id},'approved_url')">Allow Page</button>
-        <button class="btn sec sm" onclick="resolveReview(${r.id},'approved_domain')">Whitelist Domain</button>
+        ${isAdmin ? `<button class="btn sec sm" onclick="resolveReview(${r.id},'approved_domain')">Whitelist Domain</button>` : ''}
         <button class="btn danger sm" onclick="resolveReview(${r.id},'rejected')">Reject</button>
       ` : esc(r.reviewed_by)}</td>
-    </tr>`).join("") : `<tr><td colspan="5" style="color:var(--muted)">No review requests yet.</td></tr>`;
+    </tr>`).join("") : `<tr><td colspan="6" style="color:var(--muted)">No review requests.</td></tr>`;
 }
 
 async function resolveReview(id, decision) {
@@ -338,13 +532,15 @@ async function resolveReview(id, decision) {
 }
 
 async function loadAudit() {
+  const stu = document.getElementById("auditStudent").value;
   const a = document.getElementById("auditAction").value;
   const s = document.getElementById("auditSource").value;
   const q = document.getElementById("auditQuery").value;
-  const rows = await api(`/api/audit?action=${encodeURIComponent(a)}&source=${encodeURIComponent(s)}&q=${encodeURIComponent(q)}&limit=100`);
+  const rows = await api(`/api/audit?student_id=${encodeURIComponent(stu)}&action=${encodeURIComponent(a)}&source=${encodeURIComponent(s)}&q=${encodeURIComponent(q)}&limit=100`);
   document.getElementById("auditBody").innerHTML = rows.length ? rows.map(e => `
     <tr>
       <td>${new Date(e.timestamp).toLocaleTimeString()}</td>
+      <td class="mono">${esc(e.student_email || e.client_ip)}</td>
       <td><span class="pill ${e.action === 'allow' ? 'allow' : 'block'}">${esc(e.action)}</span></td>
       <td><span class="pill info">${esc(e.source)}</span></td>
       <td class="mono">${esc(e.url)}</td>
@@ -353,26 +549,27 @@ async function loadAudit() {
         <button class="btn sm" onclick="overrideVerdict('${esc(e.url)}','${esc(e.domain)}','allow')">Allow Page</button>
         <button class="btn danger sm" onclick="overrideVerdict('${esc(e.url)}','${esc(e.domain)}','block')">Block</button>
       </td>
-    </tr>`).join("") : `<tr><td colspan="6" style="color:var(--muted)">No audit entries match.</td></tr>`;
+    </tr>`).join("") : `<tr><td colspan="7" style="color:var(--muted)">No activity entries match.</td></tr>`;
 }
 
 async function overrideVerdict(url, domain, action) {
   await api("/api/verdicts/override", {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({url, domain, action, scope: "page", reason: "Teacher dashboard override"})
+    body: JSON.stringify({url, domain, action, scope: "page"})
   });
   loadAudit(); loadOverview();
 }
 
 async function loadRules() {
   const rows = await api("/api/rules");
+  const isAdmin = CURRENT_USER.role === "admin";
   document.getElementById("rulesBody").innerHTML = rows.map(r => `
     <tr>
       <td><span class="pill ${r.list_type === 'whitelist' ? 'allow' : (r.list_type === 'blacklist' ? 'block' : 'info')}">${esc(r.list_type)}</span></td>
       <td class="mono">${esc(r.pattern)}</td>
       <td>${esc(r.match_type)}</td>
       <td>${esc(r.notes)}</td>
-      <td><button class="btn danger sm" onclick="deleteRule(${r.id})">Delete</button></td>
+      ${isAdmin ? `<td><button class="btn danger sm" onclick="deleteRule(${r.id})">Delete</button></td>` : ''}
     </tr>`).join("");
 }
 
@@ -395,24 +592,123 @@ async function deleteRule(id) {
   loadRules(); loadOverview();
 }
 
+const CAT_LABELS = {
+  security: "Security, Malware & VPN/DoH Bypass Prevention",
+  adult: "Adult / NSFW Content",
+  gambling: "Gambling & Betting",
+  ads_trackers: "Ads, Trackers & Telemetry",
+  social: "Social Media Networks",
+  piracy: "Piracy & Warez",
+  scams: "Fake Shops & Scams",
+  custom: "Custom District Feeds"
+};
+
 async function loadFeeds() {
   const d = await api("/api/feeds");
-  document.getElementById("feedSummary").textContent = `Active compiled Hagezi / feed domains in memory trie: ${d.total_domains.toLocaleString()}`;
-  document.getElementById("feedsBody").innerHTML = d.feeds.length ? d.feeds.map(f => `
-    <tr>
-      <td><strong>${esc(f.name)}</strong><div class="mono" style="color:var(--muted)">${esc(f.url)}</div></td>
-      <td>${esc(f.format)}</td>
-      <td>${f.enabled ? "Yes" : "No"}</td>
-      <td>${f.entry_count.toLocaleString()}</td>
-      <td>${f.last_sync ? new Date(f.last_sync).toLocaleString() : "Never"}</td>
-      <td>${f.last_error ? `<span class="pill block">${esc(f.last_error)}</span>` : `<span class="pill allow">OK</span>`}</td>
-    </tr>`).join("") : `<tr><td colspan="6" style="color:var(--muted)">Click "Sync Feeds Now" to download configured Hagezi feeds.</td></tr>`;
+  document.getElementById("feedSummary").textContent = `Active compiled domains across enabled categories: ${d.total_domains.toLocaleString()}`;
+  const grouped = {};
+  for (const f of d.feeds) {
+    (grouped[f.category || "custom"] ||= []).push(f);
+  }
+  const html = Object.entries(grouped).map(([cat, items]) => {
+    const allOn = items.every(i => i.enabled);
+    return `
+      <div class="cat-header">
+        <strong>${esc(CAT_LABELS[cat] || cat)}</strong>
+        <div class="row">
+          <button class="btn sec sm" onclick="toggleCategory('${esc(cat)}', ${!allOn})">${allOn ? 'Disable Category' : 'Enable Category'}</button>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Enabled</th><th>Feed</th><th>Domains</th><th>Last Auto-Update</th><th>Status</th></tr></thead>
+        <tbody>
+          ${items.map(f => `
+            <tr>
+              <td>
+                <label class="switch">
+                  <input type="checkbox" ${f.enabled ? "checked" : ""} onchange="toggleFeed('${esc(f.name)}', this.checked)">
+                  <span class="slider"></span>
+                </label>
+              </td>
+              <td><strong>${esc(f.name)}</strong><div style="color:var(--muted);font-size:0.78rem">${esc(f.description || f.url)}</div></td>
+              <td>${f.entry_count.toLocaleString()}</td>
+              <td>${f.last_sync ? new Date(f.last_sync).toLocaleString() : "Pending"}</td>
+              <td>${f.last_error ? `<span class="pill block">${esc(f.last_error)}</span>` : `<span class="pill allow">OK</span>`}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>`;
+  }).join("");
+  document.getElementById("feedsCatalog").innerHTML = html;
+}
+
+async function toggleFeed(name, enabled) {
+  await api(`/api/feeds/${encodeURIComponent(name)}/toggle`, {
+    method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({enabled})
+  });
+  setTimeout(() => { loadFeeds(); loadOverview(); }, 300);
+}
+
+async function toggleCategory(category, enabled) {
+  await api(`/api/feeds/category/${encodeURIComponent(category)}/toggle`, {
+    method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({enabled})
+  });
+  setTimeout(() => { loadFeeds(); loadOverview(); }, 300);
+}
+
+async function addFeed() {
+  await api("/api/feeds", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      name: document.getElementById("feedName").value,
+      category: document.getElementById("feedCat").value,
+      url: document.getElementById("feedURL").value,
+      enabled: true
+    })
+  });
+  document.getElementById("feedName").value = "";
+  document.getElementById("feedURL").value = "";
+  loadFeeds();
 }
 
 async function syncFeeds() {
-  document.getElementById("feedSummary").textContent = "Syncing blocklists...";
+  document.getElementById("feedSummary").textContent = "Syncing enabled categories...";
   await api("/api/feeds/sync", {method: "POST"});
   loadFeeds(); loadOverview();
+}
+
+async function loadUsers() {
+  const rows = await api("/api/users");
+  document.getElementById("usersBody").innerHTML = rows.map(u => `
+    <tr>
+      <td class="mono">${esc(u.email)}</td>
+      <td>${esc(u.name)}</td>
+      <td><span class="pill ${u.role === 'admin' ? 'info' : 'allow'}">${esc(u.role)}</span></td>
+      <td>${esc(u.auth_provider)}</td>
+      <td>${u.id !== CURRENT_USER.id ? `<button class="btn danger sm" onclick="deleteUser(${u.id})">Delete</button>` : '(you)'}</td>
+    </tr>`).join("");
+}
+
+async function createUser() {
+  await api("/api/users", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      email: document.getElementById("usrEmail").value,
+      name: document.getElementById("usrName").value,
+      role: document.getElementById("usrRole").value,
+      password: document.getElementById("usrPass").value
+    })
+  });
+  document.getElementById("usrEmail").value = "";
+  document.getElementById("usrName").value = "";
+  document.getElementById("usrPass").value = "";
+  loadUsers();
+}
+
+async function deleteUser(id) {
+  await api(`/api/users/${id}`, {method: "DELETE"});
+  loadUsers();
 }
 
 async function loadAI() {
@@ -450,17 +746,16 @@ async function saveAI() {
 
 function refreshTab(tab) {
   if (tab === "overview") loadOverview();
+  if (tab === "classrooms") loadClassrooms();
   if (tab === "reviews") loadReviews();
   if (tab === "audit") loadAudit();
   if (tab === "lists") loadRules();
   if (tab === "feeds") loadFeeds();
+  if (tab === "users") loadUsers();
   if (tab === "settings") loadAI();
 }
 
-loadOverview();
-setInterval(() => {
-  if (document.getElementById("tab-overview").classList.contains("active")) loadOverview();
-}, 10000);
+bootstrap();
 </script>
 </body>
 </html>

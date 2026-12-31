@@ -415,18 +415,25 @@ func (e *Engine) fallbackOnError(urlKey string, err error) Result {
 
 // RecordAudit writes a decision audit entry.
 func (e *Engine) RecordAudit(ctx context.Context, clientIP, method, domain, rawURL string, res Result, latency time.Duration) {
+	e.RecordAuditForStudent(ctx, clientIP, 0, "", method, domain, rawURL, res, latency)
+}
+
+// RecordAuditForStudent writes a decision audit entry attributed to a specific student when known.
+func (e *Engine) RecordAuditForStudent(ctx context.Context, clientIP string, studentID int64, studentEmail, method, domain, rawURL string, res Result, latency time.Duration) {
 	_ = e.store.LogAudit(ctx, store.AuditEntry{
-		Timestamp:  time.Now().UTC(),
-		ClientIP:   clientIP,
-		Method:     method,
-		Domain:     blocklist.NormalizeDomain(domain),
-		URL:        rawURL,
-		Action:     string(res.Action),
-		Source:     res.Source,
-		Category:   res.Category,
-		Reason:     res.Reason,
-		Confidence: res.Confidence,
-		LatencyMs:  latency.Milliseconds(),
+		Timestamp:    time.Now().UTC(),
+		ClientIP:     clientIP,
+		StudentID:    studentID,
+		StudentEmail: studentEmail,
+		Method:       method,
+		Domain:       blocklist.NormalizeDomain(domain),
+		URL:          rawURL,
+		Action:       string(res.Action),
+		Source:       res.Source,
+		Category:     res.Category,
+		Reason:       res.Reason,
+		Confidence:   res.Confidence,
+		LatencyMs:    latency.Milliseconds(),
 	})
 }
 

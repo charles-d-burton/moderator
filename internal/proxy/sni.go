@@ -19,32 +19,59 @@ func (p *peekedConn) Read(b []byte) (int, error) {
 	return p.reader.Read(b)
 }
 
-// PeekClientHelloSNI peeks at the initial TLS ClientHello record on conn without
-// consuming it from the returned replayable net.Conn, extracting the SNI hostname.
+// PeekClientHelloSNI peeks at the initial TLS ClientHello on conn without
+// consuming it from the returned replayable net.Conn.
+// Supports large TLS 1.3 ClientHellos (e.g. X25519MLKEM768 post-quantum key shares)
+// that may span multiple TLS handshake records up to 64 KB.
 func PeekClientHelloSNI(conn net.Conn) (string, net.Conn, error) {
-	br := bufio.NewReaderSize(conn, 16*1024)
-	header, err := br.Peek(5)
-	if err != nil {
-		return "", &peekedConn{Conn: conn, reader: br}, err
-	}
-	// TLS Handshake record type = 0x16
-	if header[0] != 0x16 {
-		return "", &peekedConn{Conn: conn, reader: br}, errors.New("not a TLS handshake record")
-	}
-	recordLen := int(binary.BigEndian.Uint16(header[3:5]))
-	if recordLen <= 0 || recordLen > 16384 {
-		return "", &peekedConn{Conn: conn, reader: br}, errors.New("invalid TLS record length")
+	br := bufio.NewReaderSize(conn, 32*1024)
+	var rawBuf bytes.Buffer
+	var handshakeBuf bytes.Buffer
+
+	const maxRecords = 8
+	const maxTotalBytes = 64 * 1024
+
+	var expectedHandshakeLen int
+	for range maxRecords {
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(br, hdr); err != nil {
+			return "", &peekedConn{Conn: conn, reader: io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br)}, err
+		}
+		rawBuf.Write(hdr)
+
+		// TLS Handshake record type = 0x16
+		if hdr[0] != 0x16 {
+			return "", &peekedConn{Conn: conn, reader: io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br)}, errors.New("not a TLS handshake record")
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		if recLen <= 0 || recLen > 16384 || rawBuf.Len()+recLen > maxTotalBytes {
+			return "", &peekedConn{Conn: conn, reader: io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br)}, errors.New("invalid TLS record length")
+		}
+
+		payload := make([]byte, recLen)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			rawBuf.Write(payload)
+			return "", &peekedConn{Conn: conn, reader: io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br)}, err
+		}
+		rawBuf.Write(payload)
+		handshakeBuf.Write(payload)
+
+		hs := handshakeBuf.Bytes()
+		if len(hs) >= 4 && expectedHandshakeLen == 0 {
+			if hs[0] != 0x01 { // ClientHello
+				break
+			}
+			expectedHandshakeLen = 4 + (int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3]))
+		}
+		if expectedHandshakeLen > 0 && len(hs) >= expectedHandshakeLen {
+			break
+		}
 	}
 
-	raw := make([]byte, 5+recordLen)
-	if _, err := io.ReadFull(br, raw); err != nil {
-		return "", &peekedConn{Conn: conn, reader: io.MultiReader(bytes.NewReader(raw), br)}, err
-	}
-
-	sni := parseSNIFromRecord(raw[5:])
+	sni := parseSNIFromRecord(handshakeBuf.Bytes())
 	replay := &peekedConn{
 		Conn:   conn,
-		reader: io.MultiReader(bytes.NewReader(raw), br),
+		reader: io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br),
 	}
 	return sni, replay, nil
 }
@@ -58,25 +85,21 @@ func parseSNIFromRecord(payload []byte) string {
 	if pos >= len(payload) {
 		return ""
 	}
-	// Session ID
 	sessLen := int(payload[pos])
 	pos += 1 + sessLen
 	if pos+2 > len(payload) {
 		return ""
 	}
-	// Cipher suites
 	csLen := int(binary.BigEndian.Uint16(payload[pos : pos+2]))
 	pos += 2 + csLen
 	if pos+1 > len(payload) {
 		return ""
 	}
-	// Compression methods
 	compLen := int(payload[pos])
 	pos += 1 + compLen
 	if pos+2 > len(payload) {
 		return ""
 	}
-	// Extensions
 	extLen := int(binary.BigEndian.Uint16(payload[pos : pos+2]))
 	pos += 2
 	end := min(pos+extLen, len(payload))

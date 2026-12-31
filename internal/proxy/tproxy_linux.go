@@ -1,13 +1,11 @@
 package proxy
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
-	"strings"
 	"syscall"
 	"time"
 
@@ -67,34 +65,25 @@ func (s *Server) handleTransparentHTTPConn(conn net.Conn) {
 
 	clientIP := clientIPFromAddr(conn.RemoteAddr().String())
 	origDst := conn.LocalAddr().String()
-	br := bufio.NewReader(conn)
 
-	for {
-		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		req, err := http.ReadRequest(br)
-		if err != nil {
-			return
-		}
-		req.RemoteAddr = clientIP
-		host := req.Host
-		if host == "" {
-			host = origDst
-		}
-		rw := newConnResponseWriter(conn, req)
-		s.handleInspectedHTTP(rw, req, "http", host)
-		_ = req.Body.Close()
-		if err := rw.finish(); err != nil {
-			return
-		}
-		if req.Close || strings.EqualFold(req.Header.Get("Connection"), "close") {
-			return
-		}
+	srv := &http.Server{
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			req.RemoteAddr = clientIP
+			host := req.Host
+			if host == "" {
+				host = origDst
+			}
+			s.handleInspectedHTTP(w, req, "http", host)
+		}),
 	}
+	_ = srv.Serve(newOneShotListener(conn))
 }
 
 // startTransparentHTTPS accepts Linux TPROXY connections redirected from port 443
-// by Moderator's TC eBPF program, peeks the TLS ClientHello SNI, checks
-// Blacklist/Bypass, and hands off to the TLS MITM inspector.
+// by Moderator's TC eBPF program, peeks the TLS 1.3 ClientHello SNI, checks
+// Blacklist/Bypass, verifies the far-end cert, and runs streaming TLS 1.3 MITM.
 func (s *Server) startTransparentHTTPS(ctx context.Context, addr string) error {
 	ln, err := listenTransparent(ctx, addr)
 	if err != nil {
@@ -127,6 +116,7 @@ func (s *Server) handleTransparentHTTPSConn(conn net.Conn) {
 
 	start := time.Now()
 	clientIP := clientIPFromAddr(conn.RemoteAddr().String())
+	studentID, studentEmail := s.resolveStudent(clientIP, nil)
 	origDst := conn.LocalAddr().String()
 
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -148,7 +138,7 @@ func (s *Server) handleTransparentHTTPSConn(conn net.Conn) {
 
 	// Stage 1: Blacklist fast-drop at SNI layer before MITM or upstream dial.
 	if blocked, matched, src := s.lists.CheckBlacklist(domain, "https://"+domain+"/"); blocked {
-		s.engine.RecordAudit(context.Background(), clientIP, "TPROXY-TLS", domain, "https://"+domain+"/", policy.Result{
+		s.engine.RecordAuditForStudent(context.Background(), clientIP, studentID, studentEmail, "TPROXY-TLS", domain, "https://"+domain+"/", policy.Result{
 			Action:     policy.ActionBlock,
 			Source:     "blacklist",
 			Category:   src,
@@ -165,5 +155,5 @@ func (s *Server) handleTransparentHTTPSConn(conn net.Conn) {
 		return
 	}
 
-	s.serveMITMConn(replayConn, host, targetAddr, clientIP)
+	s.serveMITMConn(replayConn, host, targetAddr, clientIP, studentID, studentEmail)
 }

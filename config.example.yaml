@@ -1,5 +1,5 @@
 # Moderator — School Network Content Filter Configuration
-# Copy to config.yaml and customize for your school network.
+# Copy to config.yaml and customize for your school or district.
 
 data_dir: ./data
 
@@ -10,11 +10,12 @@ ebpf:
   attach_xdp: true           # Drop blacklisted IPs at NIC driver level (XDP)
   attach_tc: true            # Transparently mark HTTP/HTTPS for TPROXY & bypass whitelisted IPs
   proxy_mark: 1              # Must match deploy/gateway-setup.sh policy routing fwmark
+  block_quic: true           # Drop UDP/443 QUIC so browsers cleanly use inspected TLS 1.3 over TCP
   require_attach: false      # If false, falls back gracefully to userspace proxy mode
   block_ip_on_dns: false     # Optional: also push resolved IPs of blacklisted domains into eBPF
   bypass_ttl_secs: 300       # How long whitelisted TLS-bypass IPs stay in eBPF fast-path map
 
-# DNS Filter (enforces Hagezi + custom blacklists at DNS layer, feeds eBPF bypass map)
+# DNS Filter (enforces HaGeZi + custom blacklists at DNS layer, feeds eBPF bypass map)
 dns:
   enabled: true
   listen_addr: ":5353"       # Use ":53" on dedicated gateway
@@ -23,17 +24,19 @@ dns:
     - "9.9.9.9:53"
   sinkhole_ip: ""            # Empty returns NXDOMAIN; set "0.0.0.0" to sinkhole A records
 
-# TLS-Intercepting HTTP/HTTPS Proxy
+# TLS 1.3 Intercepting HTTP/HTTPS Proxy
 proxy:
   explicit_addr: ":8080"             # Explicit HTTP/HTTPS CONNECT proxy (all OSes / dev testing)
   transparent_http_addr: ""          # Set ":18080" on Linux gateway with TPROXY
   transparent_https_addr: ""         # Set ":18443" on Linux gateway with TPROXY
   max_inspect_body_bytes: 524288     # 512 KB inspected per HTML/text page
   upstream_timeout_secs: 20
-  allow_subres_from_parent: true     # Allow non-blacklisted CSS/JS/images when parent page is allowed
+  allow_subres_from_parent: true     # Stream non-blacklisted CSS/JS/images/media when parent page is allowed
   block_page_review_url: "http://localhost:9090"
+  strict_upstream_tls: true          # Verify far-end TLS 1.3 certs strictly before mirroring SANs/validity
+  strip_alt_svc: true                # Strip Alt-Svc HTTP/3 upgrade headers so browsers stay on inspected TLS 1.3
 
-# Dynamic Root CA used for TLS inspection (install ca.crt on Windows/macOS/Linux clients)
+# Dynamic Root CA used for TLS 1.3 inspection (install moderator-ca.crt on Windows/macOS/Linux/ChromeOS)
 ca:
   cert_path: ./data/ca/moderator-ca.crt
   key_path: ./data/ca/moderator-ca.key
@@ -41,33 +44,19 @@ ca:
   common_name: "Moderator School Inspection Root CA"
   valid_days: 3650
 
-# External DNS Blocklists (Hagezi compatible: domains, hosts, wildcard, adblock)
+# Selectable Categorized Blocklists (HaGeZi catalog is built-in and toggleable in the Admin Portal)
+# Built-in categories: security, ads_trackers, adult, gambling, social, piracy, scams
 blocklist:
-  sync_interval: "6h"
+  auto_update: true          # Automatically check & refresh enabled lists via ETag / Last-Modified
+  sync_interval: "6h"        # Auto-update cadence (e.g. "1h", "6h", "12h", "24h")
   cache_dir: ./data/blocklists
-  feeds:
-    - name: hagezi-pro
-      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt"
-      format: domains
-      enabled: true
-    - name: hagezi-tif
-      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/tif.txt"
-      format: domains
-      enabled: true
-    - name: hagezi-gambling
-      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/gambling.txt"
-      format: domains
-      enabled: false
-    - name: hagezi-nsfw
-      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/nsfw.txt"
-      format: domains
-      enabled: false
+  feeds: []                  # Optional extra custom feeds (name, category, description, url, format, enabled)
 
 # Evaluation order: 1) Blacklist -> 2) Whitelist -> 3) Cached/Teacher Override -> 4) AI Agent
 policy:
   default_cache_ttl: "24h"
   blocked_cache_ttl: "6h"
-  fail_closed: true                  # Block uncategorized pages if AI provider errors/times out
+  fail_closed: true
   min_confidence_to_allow: 0.65
   initial_whitelist:
     - wikipedia.org
@@ -81,23 +70,16 @@ policy:
     - loc.gov
     - pbslearningmedia.org
   initial_blacklist: []
-  # Domains that skip TLS MITM (e.g., certificate revocation checks, school SSO/MDM)
   initial_bypass_domains:
     - ocsp.digicert.com
     - ocsp.pki.goog
     - crl.microsoft.com
 
-# Configurable AI Inspection Agent
-# Supported providers:
-#   - openai    (OpenAI, Azure, vLLM, OpenRouter, Groq, LM Studio, any OpenAI-compatible endpoint)
-#   - ollama    (Local on-premise Ollama server — great for FERPA/CIPA privacy!)
-#   - anthropic (Claude Messages API)
-#   - gemini    (Google Gemini generateContent API)
-#   - heuristic (Zero-dependency offline rule/signal classifier for testing/fallback)
+# Configurable AI Inspection Agent (ollama, openai, anthropic, gemini, heuristic)
 ai:
   provider: heuristic
   model: gpt-4o-mini
-  endpoint: ""                       # e.g. "http://localhost:11434" for ollama or "https://api.openai.com/v1"
+  endpoint: ""
   api_key_env: "MODERATOR_AI_API_KEY"
   timeout_secs: 15
   max_content_chars: 6000
@@ -117,9 +99,66 @@ ai:
     - "purely recreational gaming, social media feeds, and non-educational distractions"
   custom_prompt: ""
 
-# Teacher Web Dashboard & REST API
+# Authentication & Role-Based Access Control (Local PBKDF2 + OIDC/OAuth2 SSO)
+# Roles:
+#   - admin:   Global view across all students/classrooms + system, blocklist, AI, & SSO settings
+#   - teacher: Scoped to their assigned classrooms (or Google Classroom courses) & students
+auth:
+  enabled: true
+  public_base_url: "http://localhost:9090"   # Used to construct OIDC callback URLs
+  cookie_secure: false                       # Set true when serving portal behind HTTPS
+  session_ttl_hours: 24
+  local_enabled: true
+  bootstrap_admin:
+    email: "admin@school.local"
+    name: "District Administrator"
+    password: "moderator-change-me"          # Override via MODERATOR_ADMIN_PASSWORD env var
+  oidc_providers:
+    # Google Workspace (also enables automatic Google Classroom OAuth scopes!)
+    - id: google
+      name: "Google Workspace"
+      type: google
+      enabled: false
+      issuer_url: "https://accounts.google.com"
+      client_id: ""
+      client_secret_env: "GOOGLE_CLIENT_SECRET"
+      admin_emails:
+        - "it-admin@yourschool.edu"
+      default_role: teacher
+
+    # Microsoft Entra ID (Azure AD)
+    - id: entra
+      name: "Microsoft Entra ID"
+      type: entra
+      enabled: false
+      tenant_id: "your-tenant-id"
+      client_id: ""
+      client_secret_env: "ENTRA_CLIENT_SECRET"
+      role_claim: "roles"
+      admin_groups: ["Moderator.Admin"]
+      teacher_groups: ["Moderator.Teacher"]
+      default_role: teacher
+
+    # Okta
+    - id: okta
+      name: "Okta"
+      type: okta
+      enabled: false
+      issuer_url: "https://your-district.okta.com/oauth2/default"
+      client_id: ""
+      client_secret_env: "OKTA_CLIENT_SECRET"
+      role_claim: "groups"
+      admin_groups: ["IT-Admins"]
+      teacher_groups: ["Faculty", "Teachers"]
+      default_role: teacher
+
+# Google Classroom Roster Integration
+classroom:
+  google_enabled: true
+  google_base_url: "https://classroom.googleapis.com"
+  auto_sync_interval_mins: 60
+
+# Teacher & Administrator Web Portal
 dashboard:
   enabled: true
   listen_addr: ":9090"
-  username: "teacher"
-  password: ""                       # Leave empty for open local dev, or set MODERATOR_ADMIN_PASSWORD
