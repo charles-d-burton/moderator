@@ -401,8 +401,8 @@ async function loadOverview() {
   ).join("");
   const e = d.ebpf;
   document.getElementById("ebpfBox").innerHTML = e.active
-    ? `<span class="pill allow">ACTIVE</span> iface=${esc(e.interface)} (${e.single_nic ? "single-NIC LAN==WAN" : "dual-NIC"}) xdp=${e.xdp_attached} tc=${e.tc_attached} | XDP dropped=${e.xdp_dropped} | TC bypassed=${e.tc_bypassed} redirected=${e.tc_redirected} quic_dropped=${e.tc_quic_dropped}`
-    : `<span class="pill info">USERSPACE MODE</span> TLS 1.3 strict far-end cert mirroring active. eBPF fast-path: ${esc(e.error || "disabled in config")}.`;
+    ? `<span class="pill allow">ACTIVE</span> iface=${esc(e.interface)} (${e.single_nic ? "single-NIC LAN==WAN" : "dual-NIC"}) quic=${esc(e.quic_mode || "inspect")} xdp=${e.xdp_attached} tc=${e.tc_attached} | XDP dropped=${e.xdp_dropped} | TC bypassed=${e.tc_bypassed} tcp_redir=${e.tc_redirected} quic_redir=${e.tc_quic_redirected} quic_dropped=${e.tc_quic_dropped}`
+    : `<span class="pill info">USERSPACE MODE</span> TLS 1.3 + HTTP/3 strict far-end cert mirroring active. eBPF fast-path: ${esc(e.error || "disabled in config")}.`;
 }
 
 async function runSim() {

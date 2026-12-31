@@ -91,9 +91,11 @@ table inet moderator {
         type filter hook prerouting priority mangle; policy accept;
         # Never intercept traffic destined for the gateway's own local IP(s) (e.g. Teacher Portal on 80/443)
         fib daddr type local accept
-        # Deliver TC eBPF-marked HTTP (80) & HTTPS (443) flows to local Go TPROXY sockets
+        # Deliver TC eBPF-marked TCP HTTP (80), TCP HTTPS (443), and UDP QUIC/HTTP3 (443)
+        # flows to Moderator's local Go TPROXY listeners.
         iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 80 tproxy ip to :${HTTP_TPROXY_PORT} accept
         iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 443 tproxy ip to :${HTTPS_TPROXY_PORT} accept
+        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 tproxy ip to :${HTTPS_TPROXY_PORT} accept
     }
 
     chain postrouting {

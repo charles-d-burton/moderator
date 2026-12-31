@@ -68,6 +68,8 @@ type Server struct {
 	explicitSrv *http.Server
 	tproxyHTTP  net.Listener
 	tproxyHTTPS net.Listener
+	tproxyQUIC  net.PacketConn
+	quicSrv     io.Closer
 }
 
 func NewServer(
@@ -204,6 +206,11 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("start transparent HTTPS listener: %w", err)
 		}
 	}
+	if s.cfg.TransparentQUICAddr != "" {
+		if err := s.startTransparentQUIC(ctx, s.cfg.TransparentQUICAddr); err != nil {
+			return fmt.Errorf("start transparent QUIC/HTTP3 listener: %w", err)
+		}
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -224,6 +231,12 @@ func (s *Server) Close() error {
 	}
 	if s.tproxyHTTPS != nil {
 		errs = append(errs, s.tproxyHTTPS.Close())
+	}
+	if s.quicSrv != nil {
+		errs = append(errs, s.quicSrv.Close())
+	}
+	if s.tproxyQUIC != nil {
+		errs = append(errs, s.tproxyQUIC.Close())
 	}
 	return errors.Join(errs...)
 }
@@ -341,9 +354,21 @@ func (s *Server) verifyUpstreamCertificate(host, targetAddr string) (*x509.Certi
 		baseTLS.MaxVersion = tls.VersionTLS13
 	}
 
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", targetAddr, baseTLS)
+	var rawConn net.Conn
+	var err error
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if s.transport != nil && s.transport.DialContext != nil {
+		rawConn, err = s.transport.DialContext(ctx, "tcp", targetAddr)
+	} else {
+		rawConn, err = (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", targetAddr)
+	}
 	if err != nil {
+		return nil, err
+	}
+	conn := tls.Client(rawConn, baseTLS)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
 		return nil, err
 	}
 	defer conn.Close()

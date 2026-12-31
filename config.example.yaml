@@ -24,10 +24,11 @@ data_dir: ./data
 
 # Linux gateway kernel fast-path (set true on a dedicated Linux gateway).
 # When enabled, Moderator auto-detects single-NIC vs. dual-NIC, auto-bypasses
-# the host's own IP(s), blocks QUIC UDP/443, and opens TPROXY (:18080/:18443).
+# the host's own IP(s), and opens TPROXY (:18080 TCP, :18443 TCP & UDP/HTTP3).
 ebpf:
   enabled: false
   # interface: auto          # Optional: override with e.g. eth1 or eno1
+  # quic_mode: inspect       # inspect (native HTTP/3 MITM) | block (TCP TLS 1.3 fallback) | passthrough
 
 # AI page inspection agent for uncategorized websites.
 # provider: auto | ollama | openai | anthropic | gemini | heuristic

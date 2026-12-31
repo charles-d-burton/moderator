@@ -27,13 +27,20 @@ import (
 var bpfELF []byte
 
 const (
-	statXDPTotal       uint32 = 0
-	statXDPDropped     uint32 = 1
-	statTCTotal        uint32 = 2
-	statTCDropped      uint32 = 3
-	statTCBypassed     uint32 = 4
-	statTCRedirected   uint32 = 5
-	statTCQUICDropped  uint32 = 6
+	statXDPTotal          uint32 = 0
+	statXDPDropped        uint32 = 1
+	statTCTotal           uint32 = 2
+	statTCDropped         uint32 = 3
+	statTCBypassed        uint32 = 4
+	statTCRedirected      uint32 = 5
+	statTCQUICDropped     uint32 = 6
+	statTCQUICRedirected  uint32 = 7
+)
+
+const (
+	quicModePassthrough uint32 = 0
+	quicModeBlock       uint32 = 1
+	quicModeInspect     uint32 = 2
 )
 
 // Atomic state bitmask manipulated with Go 1.23+ atomic.Uint32.Or / .And.
@@ -50,7 +57,7 @@ type bpfConfig struct {
 	HTTPSPort      uint16
 	EnableRedirect uint32
 	EmitEvents     uint32
-	BlockQUIC      uint32
+	QUICMode       uint32
 	Pad            uint32
 }
 
@@ -75,8 +82,10 @@ type Stats struct {
 	TCDropped     uint64 `json:"tc_dropped"`
 	TCBypassed    uint64 `json:"tc_bypassed"`
 	TCRedirected  uint64 `json:"tc_redirected"`
-	TCQUICDropped uint64 `json:"tc_quic_dropped"`
-	Error         string `json:"error,omitempty"`
+	TCQUICDropped    uint64 `json:"tc_quic_dropped"`
+	TCQUICRedirected uint64 `json:"tc_quic_redirected"`
+	QUICMode         string `json:"quic_mode"`
+	Error            string `json:"error,omitempty"`
 }
 
 // bpfMapRefs is published atomically via atomic.Pointer so hot-path IP map
@@ -228,17 +237,14 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 	if mark == 0 {
 		mark = 1
 	}
-	blockQUIC := uint32(0)
-	if c.cfg.BlockQUIC {
-		blockQUIC = 1
-	}
+	qMode := parseQUICMode(c.cfg.QUICMode, c.cfg.BlockQUIC)
 	bcfg := bpfConfig{
 		ProxyMark:      mark,
 		HTTPPort:       80,
 		HTTPSPort:      443,
 		EnableRedirect: 1,
 		EmitEvents:     1,
-		BlockQUIC:      blockQUIC,
+		QUICMode:       qMode,
 	}
 	zero := uint32(0)
 	if err := configMap.Put(&zero, &bcfg); err != nil {
@@ -345,6 +351,22 @@ func (c *Controller) consumeEvents(ctx context.Context, rb *ringbuf.Reader) {
 	}
 }
 
+func parseQUICMode(mode string, legacyBlock bool) uint32 {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "inspect":
+		return quicModeInspect
+	case "passthrough":
+		return quicModePassthrough
+	case "block":
+		return quicModeBlock
+	default:
+		if legacyBlock {
+			return quicModeBlock
+		}
+		return quicModePassthrough
+	}
+}
+
 func actionName(code uint8) string {
 	switch code {
 	case 1:
@@ -419,6 +441,7 @@ func (c *Controller) Stats() Stats {
 		SingleNIC:   f&flagSingleNIC != 0,
 		XDPAttached: f&flagXDPAttached != 0,
 		TCAttached:  f&flagTCAttached != 0,
+		QUICMode:    c.cfg.QUICMode,
 	}
 	if errPtr := c.attachErr.Load(); errPtr != nil {
 		out.Error = *errPtr
@@ -434,6 +457,7 @@ func (c *Controller) Stats() Stats {
 	out.TCBypassed = readPerCPUSum(refs.statsMap, statTCBypassed)
 	out.TCRedirected = readPerCPUSum(refs.statsMap, statTCRedirected)
 	out.TCQUICDropped = readPerCPUSum(refs.statsMap, statTCQUICDropped)
+	out.TCQUICRedirected = readPerCPUSum(refs.statsMap, statTCQUICRedirected)
 	return out
 }
 

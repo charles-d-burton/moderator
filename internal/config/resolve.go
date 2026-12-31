@@ -57,9 +57,21 @@ func (c *Config) Resolve() ResolveResult {
 		c.Auth.CookieSecure = true
 	}
 
-	// 3. Resolve eBPF gateway interface default.
+	// 3. Resolve eBPF gateway interface and QUIC mode defaults.
 	if strings.TrimSpace(c.EBPF.Interface) == "" {
 		c.EBPF.Interface = "auto"
+	}
+	if strings.TrimSpace(c.EBPF.QUICMode) == "" {
+		if c.EBPF.BlockQUIC {
+			c.EBPF.QUICMode = "block"
+		} else {
+			c.EBPF.QUICMode = "inspect"
+		}
+	}
+	c.EBPF.QUICMode = strings.ToLower(strings.TrimSpace(c.EBPF.QUICMode))
+	if c.EBPF.QUICMode == "inspect" {
+		// Allow browsers to upgrade to HTTP/3 when native QUIC inspection is active!
+		c.Proxy.StripAltSvc = false
 	}
 	// If eBPF gateway mode is enabled and transparent proxy ports weren't set,
 	// default them cleanly to match deploy/gateway-setup.sh.
@@ -69,6 +81,9 @@ func (c *Config) Resolve() ResolveResult {
 		}
 		if c.Proxy.TransparentHTTPSAddr == "" {
 			c.Proxy.TransparentHTTPSAddr = ":18443"
+		}
+		if c.EBPF.QUICMode == "inspect" && c.Proxy.TransparentQUICAddr == "" {
+			c.Proxy.TransparentQUICAddr = ":18443"
 		}
 	}
 

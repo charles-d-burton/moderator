@@ -32,7 +32,8 @@ type EBPFConfig struct {
 	AttachXDP     bool   `yaml:"attach_xdp"`      // Attach XDP fast-drop filter
 	AttachTC      bool   `yaml:"attach_tc"`       // Attach TC transparent proxy redirect & bypass filter
 	ProxyMark     uint32 `yaml:"proxy_mark"`      // fwmark used by policy routing for TPROXY (default 0x1)
-	BlockQUIC     bool   `yaml:"block_quic"`      // Drop UDP/443 QUIC so browsers cleanly use TLS 1.3 over TCP/443
+	QUICMode      string `yaml:"quic_mode"`       // inspect (native HTTP/3 MITM), block (TCP TLS 1.3 fallback), passthrough
+	BlockQUIC     bool   `yaml:"block_quic"`      // Legacy alias (ignored when quic_mode is set)
 	RequireAttach bool   `yaml:"require_attach"`  // Fail startup if eBPF cannot attach (false = graceful fallback)
 	BlockIPOnDNS  bool   `yaml:"block_ip_on_dns"` // Push IPs resolved for blacklisted domains into blocked_ips map
 	BypassTTLSecs int    `yaml:"bypass_ttl_secs"` // TTL for whitelisted bypass IP entries
@@ -48,7 +49,8 @@ type DNSConfig struct {
 type ProxyConfig struct {
 	ExplicitAddr          string `yaml:"explicit_addr"`            // HTTP/HTTPS CONNECT proxy listen address (e.g. ":8080")
 	TransparentHTTPAddr   string `yaml:"transparent_http_addr"`    // Linux TPROXY HTTP listen address (e.g. ":18080", empty to disable)
-	TransparentHTTPSAddr  string `yaml:"transparent_https_addr"`   // Linux TPROXY HTTPS listen address (e.g. ":18443", empty to disable)
+	TransparentHTTPSAddr  string `yaml:"transparent_https_addr"`   // Linux TPROXY TCP HTTPS listen address (e.g. ":18443", empty to disable)
+	TransparentQUICAddr   string `yaml:"transparent_quic_addr"`    // Linux TPROXY UDP QUIC/HTTP3 listen address (e.g. ":18443", empty to disable)
 	MaxInspectBodyBytes   int64  `yaml:"max_inspect_body_bytes"`   // Max response bytes buffered for AI inspection (default 512KB)
 	UpstreamTimeoutSecs   int    `yaml:"upstream_timeout_secs"`    // Timeout for upstream origin requests
 	AllowSubresFromParent bool   `yaml:"allow_subres_from_parent"` // Allow non-blacklisted subresources (CSS/JS/img) when Referer page is allowed
@@ -170,7 +172,8 @@ func Default() *Config {
 			AttachXDP:     true,
 			AttachTC:      true,
 			ProxyMark:     1,
-			BlockQUIC:     true,
+			QUICMode:      "inspect",
+			BlockQUIC:     false,
 			RequireAttach: false,
 			BlockIPOnDNS:  false,
 			BypassTTLSecs: 300,

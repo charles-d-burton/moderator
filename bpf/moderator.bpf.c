@@ -3,9 +3,11 @@
 //   1. XDP ingress: immediately drops packets destined for blacklisted IPs.
 //   2. TC ingress:
 //      - Drops blacklisted IPs
-//      - Passes whitelisted TLS-bypass IPs untouched (no MITM)
-//      - Optionally drops UDP/443 QUIC so browsers cleanly negotiate TLS 1.3 over TCP/443
-//      - Marks uncategorized HTTP (80) & HTTPS (443) flows with fwmark
+//      - Passes whitelisted TLS-bypass & local gateway IPs untouched
+//      - Handles UDP/443 QUIC according to quic_mode:
+//          0 = passthrough, 1 = block (drop -> TCP TLS 1.3 fallback),
+//          2 = inspect (mark with fwmark -> Go UDP TPROXY HTTP/3 MITM!)
+//      - Marks uncategorized TCP HTTP (80) & HTTPS (443) flows with fwmark
 //        so Linux policy routing delivers them to the Go TPROXY socket.
 //      - Emits ring-buffer telemetry events to the Go control plane.
 
@@ -19,20 +21,26 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
-#define STAT_XDP_TOTAL       0
-#define STAT_XDP_DROPPED     1
-#define STAT_TC_TOTAL        2
-#define STAT_TC_DROPPED      3
-#define STAT_TC_BYPASSED     4
-#define STAT_TC_REDIRECTED   5
-#define STAT_TC_QUIC_DROPPED 6
-#define STAT_MAX             8
+#define STAT_XDP_TOTAL         0
+#define STAT_XDP_DROPPED       1
+#define STAT_TC_TOTAL          2
+#define STAT_TC_DROPPED        3
+#define STAT_TC_BYPASSED       4
+#define STAT_TC_REDIRECTED     5
+#define STAT_TC_QUIC_DROPPED   6
+#define STAT_TC_QUIC_REDIRECT  7
+#define STAT_MAX               8
 
-#define EVENT_XDP_DROP       1
-#define EVENT_TC_DROP        2
-#define EVENT_TC_BYPASS      3
-#define EVENT_TC_REDIRECT    4
-#define EVENT_TC_QUIC_DROP   5
+#define EVENT_XDP_DROP         1
+#define EVENT_TC_DROP          2
+#define EVENT_TC_BYPASS        3
+#define EVENT_TC_REDIRECT      4
+#define EVENT_TC_QUIC_DROP     5
+#define EVENT_TC_QUIC_REDIRECT 6
+
+#define QUIC_MODE_PASSTHROUGH  0
+#define QUIC_MODE_BLOCK        1
+#define QUIC_MODE_INSPECT      2
 
 struct moderator_config {
 	__u32 proxy_mark;
@@ -40,7 +48,7 @@ struct moderator_config {
 	__u16 https_port;
 	__u32 enable_redirect;
 	__u32 emit_events;
-	__u32 block_quic;
+	__u32 quic_mode;
 	__u32 pad;
 };
 
@@ -200,15 +208,27 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 
 	__u16 https_port = cfg && cfg->https_port ? cfg->https_port : 443;
 
-	// 2. Optional UDP/443 QUIC drop so browsers cleanly fall back to inspected TLS 1.3 over TCP
-	if (ip->protocol == IPPROTO_UDP && cfg && cfg->block_quic) {
+	// 2. UDP/443 QUIC / HTTP/3 handling (passthrough, block, or native TPROXY inspect)
+	if (ip->protocol == IPPROTO_UDP && cfg && cfg->quic_mode != QUIC_MODE_PASSTHROUGH) {
 		struct udphdr *udp = (void *)ip + ip_hdr_len;
 		if ((void *)(udp + 1) > data_end) {
 			return TC_ACT_OK;
 		}
-		if (bpf_ntohs(udp->dest) == https_port && !is_ip_active(&bypass_ips, ip->daddr)) {
+		if (bpf_ntohs(udp->dest) != https_port) {
+			return TC_ACT_OK;
+		}
+		if (is_ip_active(&bypass_ips, ip->daddr)) {
+			inc_stat(STAT_TC_BYPASSED);
+			return TC_ACT_OK;
+		}
+		if (cfg->quic_mode == QUIC_MODE_BLOCK) {
 			inc_stat(STAT_TC_QUIC_DROPPED);
 			return TC_ACT_SHOT;
+		}
+		if (cfg->quic_mode == QUIC_MODE_INSPECT && cfg->proxy_mark != 0) {
+			skb->mark = cfg->proxy_mark;
+			inc_stat(STAT_TC_QUIC_REDIRECT);
+			return TC_ACT_OK;
 		}
 		return TC_ACT_OK;
 	}
@@ -229,7 +249,7 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 		return TC_ACT_OK;
 	}
 
-	// 3. Whitelisted / TLS-bypass destinations skip proxy mark
+	// 3. Whitelisted / TLS-bypass / local gateway IPs skip proxy mark
 	if (is_ip_active(&bypass_ips, ip->daddr)) {
 		inc_stat(STAT_TC_BYPASSED);
 		if (cfg && cfg->emit_events && tcp->syn && !tcp->ack) {
