@@ -1,185 +1,76 @@
-# Moderator — School Network Content Filter Configuration
-# Copy to config.yaml and customize for your school or district.
+# Moderator Configuration (Minimal & Auto-Resolving)
+# ============================================================================
+# Moderator runs with ZERO config file (`./bin/moderator`). Everything omitted
+# below is automatically resolved at startup:
+#   - Storage paths   : derived from data_dir (SQLite DB, Root CA, blocklists)
+#   - Gateway NIC     : auto-detects single-NIC (LAN==WAN) vs. dual-NIC LAN
+#   - Transparent ports: auto-enabled (:18080 / :18443) when ebpf.enabled=true
+#   - DNS upstreams   : read from non-loopback entries in /etc/resolv.conf
+#   - Public portal URL: auto-detected from this server's LAN IP + portal port
+#   - AI provider     : auto-detects OPENAI_API_KEY / ANTHROPIC_API_KEY /
+#                       GEMINI_API_KEY -> local Ollama -> offline heuristic
+#   - Blocklists      : built-in selectable HaGeZi categories managed in UI
+#   - Whitelist/Rules : managed live in the Teacher/Admin Portal
+# ============================================================================
 
+# Directory for SQLite database, generated School Root CA, and cached blocklists.
+# Default: ./data
 data_dir: ./data
 
-# Linux gateway eBPF fast-path (requires Linux + CAP_BPF + CAP_NET_ADMIN)
+# External URL students/teachers use to reach the portal (used for SSO callbacks
+# and the "Request Teacher Review" form on block pages).
+# Leave omitted to auto-detect http://<server-lan-ip>:9090.
+# public_url: https://moderator.yourschool.edu
+
+# Linux gateway kernel fast-path (set true on a dedicated Linux gateway).
+# When enabled, Moderator auto-detects single-NIC vs. dual-NIC, auto-bypasses
+# the host's own IP(s), blocks QUIC UDP/443, and opens TPROXY (:18080/:18443).
 ebpf:
-  enabled: false             # Set true on Linux gateway server
-  interface: auto            # "auto" detects single-NIC (LAN==WAN) or dual-NIC LAN interface, or specify e.g. eth1
-  attach_xdp: true           # Drop blacklisted IPs at NIC driver level (XDP)
-  attach_tc: true            # Transparently mark HTTP/HTTPS for TPROXY & bypass whitelisted IPs
-  proxy_mark: 1              # Must match deploy/gateway-setup.sh policy routing fwmark
-  block_quic: true           # Drop UDP/443 QUIC so browsers cleanly use inspected TLS 1.3 over TCP
-  require_attach: false      # If false, falls back gracefully to userspace proxy mode
-  block_ip_on_dns: false     # Optional: also push resolved IPs of blacklisted domains into eBPF
-  bypass_ttl_secs: 300       # How long whitelisted TLS-bypass IPs stay in eBPF fast-path map
+  enabled: false
+  # interface: auto          # Optional: override with e.g. eth1 or eno1
 
-# DNS Filter (enforces HaGeZi + custom blacklists at DNS layer, feeds eBPF bypass map)
-dns:
-  enabled: true
-  listen_addr: ":5353"       # Use ":53" on dedicated gateway
-  upstreams:
-    - "1.1.1.1:53"
-    - "9.9.9.9:53"
-  sinkhole_ip: ""            # Empty returns NXDOMAIN; set "0.0.0.0" to sinkhole A records
-
-# TLS 1.3 Intercepting HTTP/HTTPS Proxy
-proxy:
-  explicit_addr: ":8080"             # Explicit HTTP/HTTPS CONNECT proxy (all OSes / dev testing)
-  transparent_http_addr: ""          # Set ":18080" on Linux gateway with TPROXY
-  transparent_https_addr: ""         # Set ":18443" on Linux gateway with TPROXY
-  max_inspect_body_bytes: 524288     # 512 KB inspected per HTML/text page
-  upstream_timeout_secs: 20
-  allow_subres_from_parent: true     # Stream non-blacklisted CSS/JS/images/media when parent page is allowed
-  block_page_review_url: "http://localhost:9090"
-  strict_upstream_tls: true          # Verify far-end TLS 1.3 certs strictly before mirroring SANs/validity
-  strip_alt_svc: true                # Strip Alt-Svc HTTP/3 upgrade headers so browsers stay on inspected TLS 1.3
-  inspect_interstitial_enabled: true # Show students a calm auto-refreshing "Checking page..." screen while AI evaluates
-  inspect_interstitial_delay_ms: 350 # Grace period before showing the interstitial (fast verdicts skip it cleanly)
-
-# Dynamic Root CA used for TLS 1.3 inspection (install moderator-ca.crt on Windows/macOS/Linux/ChromeOS)
-ca:
-  cert_path: ./data/ca/moderator-ca.crt
-  key_path: ./data/ca/moderator-ca.key
-  organization: "School District Web Moderator"
-  common_name: "Moderator School Inspection Root CA"
-  valid_days: 3650
-
-# Selectable Categorized Blocklists (HaGeZi catalog is built-in and toggleable in the Admin Portal)
-# Built-in categories: security, ads_trackers, adult, gambling, social, piracy, scams
-blocklist:
-  auto_update: true          # Automatically check & refresh enabled lists via ETag / Last-Modified
-  sync_interval: "6h"        # Auto-update cadence (e.g. "1h", "6h", "12h", "24h")
-  cache_dir: ./data/blocklists
-  feeds: []                  # Optional extra custom feeds (name, category, description, url, format, enabled)
-
-# Evaluation order: 1) Blacklist -> 2) Whitelist -> 3) Remembered Verdicts/Overrides -> 4) AI Agent
-policy:
-  default_cache_ttl: "168h"          # Remember allowed pages for 7 days (0 tokens on repeat visits!)
-  domain_cache_ttl: "336h"           # Remember trusted informational/news domains for 14 days
-  blocked_cache_ttl: "6h"
-  fail_closed: true
-  min_confidence_to_allow: 0.65
-  domain_promote_threshold: 3        # Auto-remember a non-mixed domain after 3 allowed pages with 0 blocks
-  # Platforms below NEVER auto-promote to whole-domain (always evaluated per specific video/post/page,
-  # while still remembering each approved video/post so 30 students watching the same video = 1 AI call)
-  mixed_content_domains:
-    - youtube.com
-    - youtu.be
-    - reddit.com
-    - vimeo.com
-    - medium.com
-    - substack.com
-    - twitch.tv
-    - tiktok.com
-    - instagram.com
-    - x.com
-    - twitter.com
-    - facebook.com
-    - quora.com
-    - discord.com
-  initial_whitelist:
-    - wikipedia.org
-    - wikimedia.org
-    - khanacademy.org
-    - britannica.com
-    - scholar.google.com
-    - arxiv.org
-    - ncbi.nlm.nih.gov
-    - nasa.gov
-    - loc.gov
-    - pbslearningmedia.org
-  initial_blacklist: []
-  initial_bypass_domains:
-    - ocsp.digicert.com
-    - ocsp.pki.goog
-    - crl.microsoft.com
-
-# Configurable AI Inspection Agent (ollama, openai, anthropic, gemini, heuristic)
+# AI page inspection agent for uncategorized websites.
+# provider: auto | ollama | openai | anthropic | gemini | heuristic
+# With "auto" (default), just export OPENAI_API_KEY / ANTHROPIC_API_KEY /
+# GEMINI_API_KEY, or run Ollama locally — no extra config needed.
 ai:
-  provider: heuristic
-  model: gpt-4o-mini
-  endpoint: ""
-  api_key_env: "MODERATOR_AI_API_KEY"
-  timeout_secs: 15
-  max_content_chars: 6000
+  provider: auto
   grade_level: "K-12"
-  allowed_topics:
-    - "news and reputable journalism"
-    - "academic and scholarly articles"
-    - "educational tutorials, encyclopedias, and reference material"
-    - "non-malicious source code, developer documentation, and technical Q&A"
-    - "educational videos, lectures, and documentaries"
-    - "government, museum, library, and scientific datasets"
-  blocked_topics:
-    - "adult or sexually explicit content"
-    - "malware, phishing, hacking tools, and proxy/VPN bypass tools"
-    - "gambling, illegal drugs, weapons sales, and self-harm"
-    - "hate speech, graphic violence, and harassment"
-    - "purely recreational gaming, social media feeds, and non-educational distractions"
-  custom_prompt: ""
+  # model: gpt-4o-mini       # Auto-picked per provider if omitted
+  # endpoint: http://127.0.0.1:11434
+  # custom_prompt: "Allow coding tutorials and museum archives."
 
-# Authentication & Role-Based Access Control (Local PBKDF2 + OIDC/OAuth2 SSO)
-# Roles:
-#   - admin:   Global view across all students/classrooms + system, blocklist, AI, & SSO settings
-#   - teacher: Scoped to their assigned classrooms (or Google Classroom courses) & students
+# Teacher & Administrator Portal authentication.
+# Local admin login works out of the box (set MODERATOR_ADMIN_PASSWORD in env
+# or override bootstrap_admin below). Add any OIDC/OAuth2 SSO providers you use.
 auth:
   enabled: true
-  public_base_url: "http://localhost:9090"   # Used to construct OIDC callback URLs
-  cookie_secure: false                       # Set true when serving portal behind HTTPS
-  session_ttl_hours: 24
-  local_enabled: true
   bootstrap_admin:
     email: "admin@school.local"
-    name: "District Administrator"
-    password: "moderator-change-me"          # Override via MODERATOR_ADMIN_PASSWORD env var
-  oidc_providers:
-    # Google Workspace (also enables automatic Google Classroom OAuth scopes!)
-    - id: google
-      name: "Google Workspace"
-      type: google
-      enabled: false
-      issuer_url: "https://accounts.google.com"
-      client_id: ""
-      client_secret_env: "GOOGLE_CLIENT_SECRET"
-      admin_emails:
-        - "it-admin@yourschool.edu"
-      default_role: teacher
+    password: "moderator-change-me"   # Prefer MODERATOR_ADMIN_PASSWORD env var
 
-    # Microsoft Entra ID (Azure AD)
-    - id: entra
-      name: "Microsoft Entra ID"
-      type: entra
-      enabled: false
-      tenant_id: "your-tenant-id"
-      client_id: ""
-      client_secret_env: "ENTRA_CLIENT_SECRET"
-      role_claim: "roles"
-      admin_groups: ["Moderator.Admin"]
-      teacher_groups: ["Moderator.Teacher"]
-      default_role: teacher
-
-    # Okta
-    - id: okta
-      name: "Okta"
-      type: okta
-      enabled: false
-      issuer_url: "https://your-district.okta.com/oauth2/default"
-      client_id: ""
-      client_secret_env: "OKTA_CLIENT_SECRET"
-      role_claim: "groups"
-      admin_groups: ["IT-Admins"]
-      teacher_groups: ["Faculty", "Teachers"]
-      default_role: teacher
-
-# Google Classroom Roster Integration
-classroom:
-  google_enabled: true
-  google_base_url: "https://classroom.googleapis.com"
-  auto_sync_interval_mins: 60
-
-# Teacher & Administrator Web Portal
-dashboard:
-  enabled: true
-  listen_addr: ":9090"
+  # Optional SSO providers (uncomment the ones your district uses).
+  # Client secrets are automatically read from GOOGLE_CLIENT_SECRET,
+  # ENTRA_CLIENT_SECRET, OKTA_CLIENT_SECRET, or MODERATOR_OIDC_<ID>_SECRET.
+  oidc_providers: []
+  #   - id: google
+  #     type: google                  # Auto-configures Google Issuer + Classroom scopes
+  #     enabled: true
+  #     client_id: "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com"
+  #     admin_emails: ["it-admin@yourschool.edu"]
+  #
+  #   - id: entra
+  #     type: entra                   # Auto-configures Entra v2.0 Issuer from tenant_id
+  #     enabled: true
+  #     tenant_id: "YOUR_AZURE_TENANT_ID"
+  #     client_id: "YOUR_ENTRA_CLIENT_ID"
+  #     admin_groups: ["Moderator.Admin"]
+  #     teacher_groups: ["Moderator.Teacher"]
+  #
+  #   - id: okta
+  #     type: okta
+  #     enabled: true
+  #     issuer_url: "https://your-district.okta.com/oauth2/default"
+  #     client_id: "YOUR_OKTA_CLIENT_ID"
+  #     admin_groups: ["IT-Admins"]
+  #     teacher_groups: ["Faculty"]

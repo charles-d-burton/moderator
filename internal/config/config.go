@@ -9,8 +9,11 @@ import (
 )
 
 // Config holds the full runtime configuration for Moderator.
+// Almost every field is optional: Config.Resolve() automatically detects
+// paths, LAN URL, DNS upstreams, gateway NIC, and AI provider at startup.
 type Config struct {
 	DataDir   string          `yaml:"data_dir"`
+	PublicURL string          `yaml:"public_url"` // Optional external URL for SSO callbacks & block-page review links (auto-detected if omitted)
 	EBPF      EBPFConfig      `yaml:"ebpf"`
 	DNS       DNSConfig       `yaml:"dns"`
 	Proxy     ProxyConfig     `yaml:"proxy"`
@@ -175,25 +178,25 @@ func Default() *Config {
 		DNS: DNSConfig{
 			Enabled:    true,
 			ListenAddr: ":5353",
-			Upstreams:  []string{"1.1.1.1:53", "9.9.9.9:53"},
+			Upstreams:  nil, // Auto-resolved from /etc/resolv.conf (fallback 1.1.1.1:53, 9.9.9.9:53)
 			SinkholeIP: "",
 		},
 		Proxy: ProxyConfig{
-			ExplicitAddr:          ":8080",
-			TransparentHTTPAddr:   "",
-			TransparentHTTPSAddr:  "",
-			MaxInspectBodyBytes:   512 * 1024,
-			UpstreamTimeoutSecs:   20,
-			AllowSubresFromParent: true,
-			BlockPageReviewURL:    "http://localhost:9090",
+			ExplicitAddr:               ":8080",
+			TransparentHTTPAddr:        "",
+			TransparentHTTPSAddr:       "",
+			MaxInspectBodyBytes:        512 * 1024,
+			UpstreamTimeoutSecs:        20,
+			AllowSubresFromParent:      true,
+			BlockPageReviewURL:         "", // Auto-resolved from PublicURL / LAN IP
 			StrictUpstreamTLS:          true,
 			StripAltSvc:                true,
 			InspectInterstitialEnabled: true,
 			InspectInterstitialDelayMs: 350,
 		},
 		CA: CAConfig{
-			CertPath:     "./data/ca/moderator-ca.crt",
-			KeyPath:      "./data/ca/moderator-ca.key",
+			CertPath:     "", // Auto-derived as <data_dir>/ca/moderator-ca.crt
+			KeyPath:      "", // Auto-derived as <data_dir>/ca/moderator-ca.key
 			Organization: "School District Web Moderator",
 			CommonName:   "Moderator School Inspection Root CA",
 			ValidDays:    3650,
@@ -201,8 +204,8 @@ func Default() *Config {
 		Blocklist: BlocklistConfig{
 			AutoUpdate:   true,
 			SyncInterval: "6h",
-			CacheDir:     "./data/blocklists",
-			Feeds:        nil, // Populated from built-in selectable HaGeZi category catalog
+			CacheDir:     "", // Auto-derived as <data_dir>/blocklists
+			Feeds:        nil,
 		},
 		Policy: PolicyConfig{
 			DefaultCacheTTL:        "168h",
@@ -254,8 +257,8 @@ func Default() *Config {
 			},
 		},
 		AI: AIConfig{
-			Provider:        "heuristic",
-			Model:           "gpt-4o-mini",
+			Provider:        "auto", // Auto-detects API key env vars -> local Ollama -> offline heuristic
+			Model:           "",     // Auto-selected per provider
 			Endpoint:        "",
 			APIKeyEnv:       "MODERATOR_AI_API_KEY",
 			TimeoutSecs:     15,
@@ -279,7 +282,7 @@ func Default() *Config {
 		},
 		Auth: AuthConfig{
 			Enabled:         true,
-			PublicBaseURL:   "http://localhost:9090",
+			PublicBaseURL:   "", // Auto-resolved from PublicURL / LAN IP
 			CookieSecure:    false,
 			SessionTTLHours: 24,
 			LocalEnabled:    true,
@@ -301,52 +304,21 @@ func Default() *Config {
 	}
 }
 
-// Load reads YAML configuration from path and merges onto defaults.
+// Load reads YAML configuration from path, merges onto defaults, and
+// auto-resolves all host/environment-detectable settings.
 func Load(path string) (*Config, error) {
 	cfg := Default()
-	if path == "" {
-		applyEnv(cfg)
-		return cfg, nil
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read config %q: %w", path, err)
+		}
+		if err := yaml.Unmarshal(raw, cfg); err != nil {
+			return nil, fmt.Errorf("parse config %q: %w", path, err)
+		}
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config %q: %w", path, err)
-	}
-	if err := yaml.Unmarshal(raw, cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
-	}
-	applyEnv(cfg)
+	cfg.Resolve()
 	return cfg, nil
-}
-
-func applyEnv(cfg *Config) {
-	if cfg.AI.APIKey == "" && cfg.AI.APIKeyEnv != "" {
-		if v := os.Getenv(cfg.AI.APIKeyEnv); v != "" {
-			cfg.AI.APIKey = v
-		}
-	}
-	if cfg.AI.APIKey == "" {
-		for _, k := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"} {
-			if v := os.Getenv(k); v != "" {
-				if (k == "OPENAI_API_KEY" && cfg.AI.Provider == "openai") ||
-					(k == "ANTHROPIC_API_KEY" && cfg.AI.Provider == "anthropic") ||
-					(k == "GEMINI_API_KEY" && cfg.AI.Provider == "gemini") {
-					cfg.AI.APIKey = v
-					break
-				}
-			}
-		}
-	}
-	if v := os.Getenv("MODERATOR_ADMIN_PASSWORD"); v != "" {
-		cfg.Auth.BootstrapAdmin.Password = v
-		cfg.Dashboard.Password = v
-	}
-	for i := range cfg.Auth.OIDCProviders {
-		p := &cfg.Auth.OIDCProviders[i]
-		if p.ClientSecret == "" && p.ClientSecretEnv != "" {
-			p.ClientSecret = os.Getenv(p.ClientSecretEnv)
-		}
-	}
 }
 
 func (c *PolicyConfig) DefaultCacheDuration() time.Duration {

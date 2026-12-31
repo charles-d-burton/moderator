@@ -44,10 +44,17 @@ Moderator uses **zero `sync.Mutex` / `sync.RWMutex`** across the entire codebase
 
 ## Quick Start
 
-### Build & Run Locally
+### Zero-Config Local Run
+Moderator auto-resolves storage paths, LAN portal URL, upstream DNS (`/etc/resolv.conf`), single-NIC vs. dual-NIC gateway interface, and AI provider (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` → local Ollama → offline heuristic):
+
+```bash
+make build
+./bin/moderator
+```
+
+Or copy the minimal [config.example.yaml](config.example.yaml) to `config.yaml` to customize SSO (Google Workspace, Microsoft Entra ID, Okta), AI settings, or gateway mode:
 ```bash
 cp config.example.yaml config.yaml
-make build
 ./bin/moderator --config config.yaml
 ```
 

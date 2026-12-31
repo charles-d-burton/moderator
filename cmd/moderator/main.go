@@ -69,6 +69,15 @@ func main() {
 	if *aiModel != "" {
 		cfg.AI.Model = *aiModel
 	}
+	resolved := cfg.Resolve()
+	logger.Info("configuration resolved",
+		"public_url", resolved.PublicURL,
+		"dns_upstreams", resolved.DNSUpstreams,
+		"ai_provider", resolved.AIProvider,
+		"ai_model", resolved.AIModel,
+		"ebpf_enabled", cfg.EBPF.Enabled,
+		"ebpf_interface", cfg.EBPF.Interface,
+	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

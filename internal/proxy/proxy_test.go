@@ -69,6 +69,7 @@ func TestEndToEndTLS13MITMCertMirroringAndPageLevelAllowance(t *testing.T) {
 
 	proxyCfg := config.Default().Proxy
 	proxyCfg.ExplicitAddr = ""
+	proxyCfg.BlockPageReviewURL = "http://localhost:9090"
 	proxyCfg.StrictUpstreamTLS = true
 	proxyCfg.StripAltSvc = true
 	proxySrv := NewServer(proxyCfg, aiCfg, auth, lists, eng, nil)
