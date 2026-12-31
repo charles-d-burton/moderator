@@ -49,6 +49,7 @@ const (
 	flagXDPAttached
 	flagTCAttached
 	flagSingleNIC
+	flagL3
 )
 
 type bpfConfig struct {
@@ -58,7 +59,7 @@ type bpfConfig struct {
 	EnableRedirect uint32
 	EmitEvents     uint32
 	QUICMode       uint32
-	Pad            uint32
+	IsL3           uint32
 }
 
 type FlowEvent struct {
@@ -71,11 +72,12 @@ type FlowEvent struct {
 }
 
 type Stats struct {
-	Active        bool   `json:"active"`
-	Interface     string `json:"interface"`
-	SingleNIC     bool   `json:"single_nic"`
-	XDPAttached   bool   `json:"xdp_attached"`
-	TCAttached    bool   `json:"tc_attached"`
+	Active           bool   `json:"active"`
+	Interface        string `json:"interface"`
+	SingleNIC        bool   `json:"single_nic"`
+	IsL3             bool   `json:"is_l3"`
+	XDPAttached      bool   `json:"xdp_attached"`
+	TCAttached       bool   `json:"tc_attached"`
 	XDPTotal      uint64 `json:"xdp_total"`
 	XDPDropped    uint64 `json:"xdp_dropped"`
 	TCTotal       uint64 `json:"tc_total"`
@@ -218,6 +220,14 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 	if err != nil {
 		return fmt.Errorf("lookup interface %q: %w", ifaceName, err)
 	}
+	// Layer-3 tunnel interfaces (WireGuard wg0, TUN) carry raw IP packets with no
+	// 14-byte Ethernet header (len(HardwareAddr) == 0).
+	isL3 := len(iface.HardwareAddr) == 0
+	if isL3 {
+		c.flags.Or(flagL3)
+	} else {
+		c.flags.And(^flagL3)
+	}
 
 	spec, err := LoadSpec()
 	if err != nil {
@@ -238,6 +248,10 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		mark = 1
 	}
 	qMode := parseQUICMode(c.cfg.QUICMode, c.cfg.BlockQUIC)
+	var isL3Val uint32
+	if isL3 {
+		isL3Val = 1
+	}
 	bcfg := bpfConfig{
 		ProxyMark:      mark,
 		HTTPPort:       80,
@@ -245,6 +259,7 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		EnableRedirect: 1,
 		EmitEvents:     1,
 		QUICMode:       qMode,
+		IsL3:           isL3Val,
 	}
 	zero := uint32(0)
 	if err := configMap.Put(&zero, &bcfg); err != nil {
@@ -261,7 +276,7 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		})
 		if err != nil {
 			_ = c.handleClose(st)
-			return fmt.Errorf("attach XDP to %s: %w", c.cfg.Interface, err)
+			return fmt.Errorf("attach XDP to %s: %w", ifaceName, err)
 		}
 		st.xdpLink = l
 		c.flags.Or(flagXDPAttached)
@@ -276,7 +291,7 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		})
 		if err != nil {
 			_ = c.handleClose(st)
-			return fmt.Errorf("attach TCX ingress to %s: %w", c.cfg.Interface, err)
+			return fmt.Errorf("attach TCX ingress to %s: %w", ifaceName, err)
 		}
 		st.tcLink = l
 		c.flags.Or(flagTCAttached)
@@ -311,6 +326,7 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 	f := c.flags.Load()
 	c.logger.Info("eBPF fast-path attached",
 		"interface", ifaceName,
+		"is_l3", isL3,
 		"single_nic", singleNIC,
 		"xdp", f&flagXDPAttached != 0,
 		"tc", f&flagTCAttached != 0,
@@ -377,6 +393,10 @@ func actionName(code uint8) string {
 		return "tc_bypass"
 	case 4:
 		return "tc_redirect"
+	case 5:
+		return "tc_quic_drop"
+	case 6:
+		return "tc_quic_redirect"
 	default:
 		return "unknown"
 	}
@@ -439,6 +459,7 @@ func (c *Controller) Stats() Stats {
 		Active:      f&flagActive != 0,
 		Interface:   iface,
 		SingleNIC:   f&flagSingleNIC != 0,
+		IsL3:        f&flagL3 != 0,
 		XDPAttached: f&flagXDPAttached != 0,
 		TCAttached:  f&flagTCAttached != 0,
 		QUICMode:    c.cfg.QUICMode,

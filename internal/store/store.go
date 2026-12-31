@@ -1174,7 +1174,8 @@ func (s *Store) UpsertFeedStatus(ctx context.Context, f FeedStatus) error {
 	return err
 }
 
-// SeedFeed inserts a feed into the catalog only if it doesn't already exist (preserving admin toggles).
+// SeedFeed inserts a feed into the catalog or updates its catalog metadata/URL
+// if it already exists, while preserving the administrator's enabled toggle.
 func (s *Store) SeedFeed(ctx context.Context, f FeedStatus) error {
 	enabled := 0
 	if f.Enabled {
@@ -1184,8 +1185,16 @@ func (s *Store) SeedFeed(ctx context.Context, f FeedStatus) error {
 		f.Category = "custom"
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO blocklist_feeds (name, category, description, url, format, enabled)
+		INSERT INTO blocklist_feeds (name, category, description, url, format, enabled)
 		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			category = excluded.category,
+			description = excluded.description,
+			format = excluded.format,
+			etag = CASE WHEN blocklist_feeds.url != excluded.url THEN '' ELSE blocklist_feeds.etag END,
+			last_modified = CASE WHEN blocklist_feeds.url != excluded.url THEN '' ELSE blocklist_feeds.last_modified END,
+			last_error = CASE WHEN blocklist_feeds.url != excluded.url THEN '' ELSE blocklist_feeds.last_error END,
+			url = excluded.url
 	`, f.Name, f.Category, f.Description, f.URL, f.Format, enabled)
 	return err
 }

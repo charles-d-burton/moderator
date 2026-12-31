@@ -49,7 +49,7 @@ struct moderator_config {
 	__u32 enable_redirect;
 	__u32 emit_events;
 	__u32 quic_mode;
-	__u32 pad;
+	__u32 is_l3;
 };
 
 struct flow_event {
@@ -141,25 +141,36 @@ int xdp_moderator_filter(struct xdp_md *ctx) {
 	void *data = (void *)(long)ctx->data;
 	void *data_end = (void *)(long)ctx->data_end;
 
-	struct ethhdr *eth = data;
-	if ((void *)(eth + 1) > data_end) {
-		return XDP_PASS;
-	}
-	if (eth->h_proto != bpf_htons(ETH_P_IP)) {
-		return XDP_PASS;
-	}
+	__u32 zero = 0;
+	struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
 
-	struct iphdr *ip = (void *)(eth + 1);
-	if ((void *)(ip + 1) > data_end) {
-		return XDP_PASS;
+	struct iphdr *ip = NULL;
+	if (cfg && cfg->is_l3) {
+		ip = data;
+		if ((void *)(ip + 1) > data_end) {
+			return XDP_PASS;
+		}
+		if (ip->version != 4) {
+			return XDP_PASS;
+		}
+	} else {
+		struct ethhdr *eth = data;
+		if ((void *)(eth + 1) > data_end) {
+			return XDP_PASS;
+		}
+		if (eth->h_proto != bpf_htons(ETH_P_IP)) {
+			return XDP_PASS;
+		}
+		ip = (void *)(eth + 1);
+		if ((void *)(ip + 1) > data_end) {
+			return XDP_PASS;
+		}
 	}
 
 	inc_stat(STAT_XDP_TOTAL);
 
 	if (is_ip_active(&blocked_ips, ip->daddr)) {
 		inc_stat(STAT_XDP_DROPPED);
-		__u32 zero = 0;
-		struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
 		if (cfg && cfg->emit_events) {
 			emit_flow_event(ip->saddr, ip->daddr, 0, 0, ip->protocol, EVENT_XDP_DROP);
 		}
@@ -174,23 +185,33 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 	void *data = (void *)(long)skb->data;
 	void *data_end = (void *)(long)skb->data_end;
 
-	struct ethhdr *eth = data;
-	if ((void *)(eth + 1) > data_end) {
-		return TC_ACT_OK;
-	}
-	if (eth->h_proto != bpf_htons(ETH_P_IP)) {
-		return TC_ACT_OK;
-	}
+	__u32 zero = 0;
+	struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
 
-	struct iphdr *ip = (void *)(eth + 1);
-	if ((void *)(ip + 1) > data_end) {
-		return TC_ACT_OK;
+	struct iphdr *ip = NULL;
+	if (cfg && cfg->is_l3) {
+		ip = data;
+		if ((void *)(ip + 1) > data_end) {
+			return TC_ACT_OK;
+		}
+		if (ip->version != 4) {
+			return TC_ACT_OK;
+		}
+	} else {
+		struct ethhdr *eth = data;
+		if ((void *)(eth + 1) > data_end) {
+			return TC_ACT_OK;
+		}
+		if (eth->h_proto != bpf_htons(ETH_P_IP)) {
+			return TC_ACT_OK;
+		}
+		ip = (void *)(eth + 1);
+		if ((void *)(ip + 1) > data_end) {
+			return TC_ACT_OK;
+		}
 	}
 
 	inc_stat(STAT_TC_TOTAL);
-
-	__u32 zero = 0;
-	struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
 
 	// 1. Blacklist fast-drop at TC layer
 	if (is_ip_active(&blocked_ips, ip->daddr)) {
@@ -203,6 +224,9 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 
 	__u32 ip_hdr_len = (__u32)ip->ihl * 4;
 	if (ip_hdr_len < sizeof(struct iphdr) || ip_hdr_len > 60) {
+		return TC_ACT_OK;
+	}
+	if ((void *)ip + ip_hdr_len > data_end) {
 		return TC_ACT_OK;
 	}
 

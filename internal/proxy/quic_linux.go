@@ -105,6 +105,16 @@ func (t *transparentUDPConn) SetWriteDeadline(dl time.Time) error {
 	return t.udp.SetWriteDeadline(dl)
 }
 
+// SetReadBuffer, SetWriteBuffer, and SyscallConn allow quic-go to size UDP
+// socket buffers (SO_RCVBUF/SO_SNDBUF) and enable DPLPMTUD without logging
+// warnings, while intentionally omitting ReadMsgUDP/WriteMsgUDP so quic-go
+// keeps routing datagrams through our TPROXY ReadFrom/WriteTo hooks.
+func (t *transparentUDPConn) SetReadBuffer(bytes int) error  { return t.udp.SetReadBuffer(bytes) }
+func (t *transparentUDPConn) SetWriteBuffer(bytes int) error { return t.udp.SetWriteBuffer(bytes) }
+func (t *transparentUDPConn) SyscallConn() (syscall.RawConn, error) {
+	return t.udp.SyscallConn()
+}
+
 func parseOrigDstIPv4(oob []byte) ([4]byte, bool) {
 	msgs, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {

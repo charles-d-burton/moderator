@@ -129,3 +129,57 @@ func TestSelectableCategoryFeedsAndConditionalETagSync(t *testing.T) {
 		t.Fatalf("expected gambling domain unblocked immediately after disabling category")
 	}
 }
+
+func TestSeedFeedMigratesURLWhilePreservingEnabledToggle(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Seed an older URL and disable it (simulating an existing DB where admin toggled it off).
+	if err := st.SeedFeed(ctx, store.FeedStatus{
+		Name:     "hagezi-pro",
+		Category: "ads_trackers",
+		URL:      "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/pro.txt",
+		Format:   "domains",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("initial SeedFeed: %v", err)
+	}
+	if err := st.SetFeedEnabled(ctx, "hagezi-pro", false); err != nil {
+		t.Fatalf("SetFeedEnabled: %v", err)
+	}
+
+	// Re-seeding the catalog should update the URL to wildcard/pro-onlydomains.txt
+	// while keeping Enabled == false!
+	mgr := NewManager(config.BlocklistConfig{CacheDir: t.TempDir()}, st, nil)
+	if err := mgr.SeedCatalog(ctx); err != nil {
+		t.Fatalf("SeedCatalog: %v", err)
+	}
+
+	feeds, err := st.ListFeedStatuses(ctx)
+	if err != nil {
+		t.Fatalf("ListFeedStatuses: %v", err)
+	}
+	var found *store.FeedStatus
+	for i := range feeds {
+		if !strings.Contains(feeds[i].URL, "/wildcard/") || !strings.HasSuffix(feeds[i].URL, "-onlydomains.txt") {
+			t.Errorf("catalog feed %q has unexpected URL %q", feeds[i].Name, feeds[i].URL)
+		}
+		if feeds[i].Name == "hagezi-pro" {
+			found = &feeds[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("hagezi-pro not found after SeedCatalog")
+	}
+	if found.Enabled {
+		t.Errorf("expected SeedCatalog to preserve admin Enabled=false toggle, got true")
+	}
+	wantURL := "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt"
+	if found.URL != wantURL {
+		t.Errorf("migrated URL = %q, want %q", found.URL, wantURL)
+	}
+}
