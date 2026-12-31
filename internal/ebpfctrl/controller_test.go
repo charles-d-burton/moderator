@@ -46,3 +46,24 @@ func TestLocalHostIPv4sExcludesLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestDetectGatewayInterfaceAutoAndExplicit(t *testing.T) {
+	// Explicit default-route interface should be recognized cleanly without error.
+	if def := defaultRouteInterface(); def != "" {
+		name, single, err := DetectGatewayInterface(def)
+		if err != nil {
+			t.Fatalf("DetectGatewayInterface(%q) err: %v", def, err)
+		}
+		if name != def || !single {
+			t.Errorf("expected explicit default-route iface %q to report singleNIC=true, got name=%q single=%v", def, name, single)
+		}
+	}
+
+	// Auto mode should succeed whenever at least one active IPv4 NIC exists.
+	if len(activePhysicalIPv4Interfaces()) > 0 {
+		name, _, err := DetectGatewayInterface("auto")
+		if err != nil || name == "" {
+			t.Fatalf("DetectGatewayInterface(auto) failed: name=%q err=%v", name, err)
+		}
+	}
+}

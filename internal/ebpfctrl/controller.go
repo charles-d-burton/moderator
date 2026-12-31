@@ -1,6 +1,7 @@
 package ebpfctrl
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	_ "embed"
@@ -9,6 +10,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +41,7 @@ const (
 	flagActive uint32 = 1 << iota
 	flagXDPAttached
 	flagTCAttached
+	flagSingleNIC
 )
 
 type bpfConfig struct {
@@ -60,14 +64,15 @@ type FlowEvent struct {
 }
 
 type Stats struct {
-	Active       bool   `json:"active"`
-	Interface    string `json:"interface"`
-	XDPAttached  bool   `json:"xdp_attached"`
-	TCAttached   bool   `json:"tc_attached"`
-	XDPTotal     uint64 `json:"xdp_total"`
-	XDPDropped   uint64 `json:"xdp_dropped"`
-	TCTotal      uint64 `json:"tc_total"`
-	TCDropped    uint64 `json:"tc_dropped"`
+	Active        bool   `json:"active"`
+	Interface     string `json:"interface"`
+	SingleNIC     bool   `json:"single_nic"`
+	XDPAttached   bool   `json:"xdp_attached"`
+	TCAttached    bool   `json:"tc_attached"`
+	XDPTotal      uint64 `json:"xdp_total"`
+	XDPDropped    uint64 `json:"xdp_dropped"`
+	TCTotal       uint64 `json:"tc_total"`
+	TCDropped     uint64 `json:"tc_dropped"`
 	TCBypassed    uint64 `json:"tc_bypassed"`
 	TCRedirected  uint64 `json:"tc_redirected"`
 	TCQUICDropped uint64 `json:"tc_quic_dropped"`
@@ -106,13 +111,14 @@ type ctrlCmd struct {
 // using a channel actor for attach/close lifecycle and lock-free atomics
 // (atomic.Pointer + atomic.Uint32.Or/And) for hot-path map/stats access.
 type Controller struct {
-	cfg       config.EBPFConfig
-	logger    *slog.Logger
-	cmdCh     chan ctrlCmd
-	flags     atomic.Uint32
-	maps      atomic.Pointer[bpfMapRefs]
-	attachErr atomic.Pointer[string]
-	onEvent   atomic.Pointer[func(FlowEvent)]
+	cfg           config.EBPFConfig
+	logger        *slog.Logger
+	cmdCh         chan ctrlCmd
+	flags         atomic.Uint32
+	resolvedIface atomic.Pointer[string]
+	maps          atomic.Pointer[bpfMapRefs]
+	attachErr     atomic.Pointer[string]
+	onEvent       atomic.Pointer[func(FlowEvent)]
 }
 
 func New(cfg config.EBPFConfig, logger *slog.Logger) *Controller {
@@ -188,9 +194,20 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		return fmt.Errorf("remove memlock rlimit: %w", err)
 	}
 
-	iface, err := net.InterfaceByName(c.cfg.Interface)
+	ifaceName, singleNIC, err := DetectGatewayInterface(c.cfg.Interface)
 	if err != nil {
-		return fmt.Errorf("lookup interface %q: %w", c.cfg.Interface, err)
+		return err
+	}
+	c.resolvedIface.Store(&ifaceName)
+	if singleNIC {
+		c.flags.Or(flagSingleNIC)
+	} else {
+		c.flags.And(^flagSingleNIC)
+	}
+
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return fmt.Errorf("lookup interface %q: %w", ifaceName, err)
 	}
 
 	spec, err := LoadSpec()
@@ -287,7 +304,8 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 
 	f := c.flags.Load()
 	c.logger.Info("eBPF fast-path attached",
-		"interface", c.cfg.Interface,
+		"interface", ifaceName,
+		"single_nic", singleNIC,
 		"xdp", f&flagXDPAttached != 0,
 		"tc", f&flagTCAttached != 0,
 		"proxy_mark", mark,
@@ -391,9 +409,14 @@ func (c *Controller) RemoveBypassIP(ip net.IP) error {
 // Stats reads eBPF state and per-CPU packet counters lock-free.
 func (c *Controller) Stats() Stats {
 	f := c.flags.Load()
+	iface := c.cfg.Interface
+	if p := c.resolvedIface.Load(); p != nil && *p != "" {
+		iface = *p
+	}
 	out := Stats{
 		Active:      f&flagActive != 0,
-		Interface:   c.cfg.Interface,
+		Interface:   iface,
+		SingleNIC:   f&flagSingleNIC != 0,
 		XDPAttached: f&flagXDPAttached != 0,
 		TCAttached:  f&flagTCAttached != 0,
 	}
@@ -476,6 +499,101 @@ func ipv4ToKey(ip net.IP) (uint32, bool) {
 		return 0, false
 	}
 	return binary.LittleEndian.Uint32(v4), true
+}
+
+// DetectGatewayInterface resolves the target LAN interface and detects whether
+// the host is operating in single-NIC mode (LAN == WAN).
+// When configured is "" or "auto", it inspects active non-virtual IPv4 interfaces
+// and Linux's default route (/proc/net/route) to pick the right interface automatically.
+func DetectGatewayInterface(configured string) (ifaceName string, singleNIC bool, err error) {
+	candidates := activePhysicalIPv4Interfaces()
+	defaultIface := defaultRouteInterface()
+
+	cfg := strings.TrimSpace(configured)
+	if cfg != "" && !strings.EqualFold(cfg, "auto") {
+		single := len(candidates) <= 1 || (defaultIface != "" && cfg == defaultIface)
+		return cfg, single, nil
+	}
+
+	if len(candidates) == 0 {
+		if defaultIface != "" {
+			return defaultIface, true, nil
+		}
+		return "", false, errors.New("could not auto-detect an active IPv4 network interface; set ebpf.interface explicitly")
+	}
+
+	if len(candidates) == 1 {
+		return candidates[0], true, nil
+	}
+
+	// Multi-NIC host: prefer the non-default-route (LAN) interface.
+	for _, name := range candidates {
+		if name != defaultIface {
+			return name, false, nil
+		}
+	}
+	return candidates[0], true, nil
+}
+
+func activePhysicalIPv4Interfaces() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isVirtualInterfaceName(ifc.Name) {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		hasGlobalV4 := false
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+				if v4 := ipNet.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
+					hasGlobalV4 = true
+					break
+				}
+			}
+		}
+		if hasGlobalV4 {
+			out = append(out, ifc.Name)
+		}
+	}
+	return out
+}
+
+func isVirtualInterfaceName(name string) bool {
+	for _, p := range []string{"lo", "docker", "br-", "veth", "virbr", "tailscale", "wg", "tun", "tap", "cni", "flannel", "cali"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultRouteInterface() string {
+	f, err := os.Open("/proc/net/route")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() { // skip header
+		return ""
+	}
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 2 && fields[1] == "00000000" {
+			return fields[0]
+		}
+	}
+	return ""
 }
 
 func localHostIPv4s() []net.IP {

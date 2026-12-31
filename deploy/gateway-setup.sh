@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Moderator Linux Gateway Setup Script
-# Configures IP forwarding, policy routing for eBPF-marked HTTP/HTTPS packets,
-# and TPROXY rules to deliver LAN student traffic into Moderator's Go proxy.
+# Auto-detects single-NIC (router-on-a-stick) vs. dual-NIC hosts, then configures
+# IP forwarding, ICMP redirect suppression, policy routing for eBPF-marked
+# HTTP/HTTPS packets, and nftables TPROXY delivery + WAN NAT masquerading.
 #
-# Usage (dual-NIC or single-NIC router-on-a-stick):
-#   sudo LAN_IFACE=eth1 WAN_IFACE=eth0 PROXY_MARK=1 HTTP_TPROXY_PORT=18080 HTTPS_TPROXY_PORT=18443 ./deploy/gateway-setup.sh
-#   sudo LAN_IFACE=eth0 WAN_IFACE=eth0 ./deploy/gateway-setup.sh   # single-NIC mode
+# Usage:
+#   sudo ./deploy/gateway-setup.sh                                   # auto-detect NIC(s)
+#   sudo LAN_IFACE=eth1 WAN_IFACE=eth0 ./deploy/gateway-setup.sh     # explicit dual-NIC
+#   sudo LAN_IFACE=eth0 WAN_IFACE=eth0 ./deploy/gateway-setup.sh     # explicit single-NIC
 
 set -euo pipefail
 
-LAN_IFACE="${LAN_IFACE:-eth1}"
-WAN_IFACE="${WAN_IFACE:-eth0}"
 PROXY_MARK="${PROXY_MARK:-1}"
 ROUTE_TABLE="${ROUTE_TABLE:-100}"
 HTTP_TPROXY_PORT="${HTTP_TPROXY_PORT:-18080}"
@@ -20,6 +20,54 @@ if [[ "${EUID}" -ne 0 ]]; then
   echo "ERROR: Please run as root (sudo)." >&2
   exit 1
 fi
+
+# Detect default-route (WAN) interface and candidate non-loopback IPv4 interfaces.
+DEFAULT_IFACE="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+mapfile -t CANDIDATE_IFACES < <(
+  ip -o -4 addr show scope global 2>/dev/null \
+    | awk '{print $2}' \
+    | grep -Ev '^(lo|docker|br-|veth|virbr|tailscale|wg|tun|tap)' \
+    | awk '!seen[$0]++'
+)
+
+WAN_IFACE="${WAN_IFACE:-${DEFAULT_IFACE}}"
+if [[ -z "${WAN_IFACE}" && "${#CANDIDATE_IFACES[@]}" -gt 0 ]]; then
+  WAN_IFACE="${CANDIDATE_IFACES[0]}"
+fi
+
+if [[ -z "${LAN_IFACE:-}" ]]; then
+  if [[ "${#CANDIDATE_IFACES[@]}" -le 1 ]]; then
+    LAN_IFACE="${WAN_IFACE}"
+  else
+    # Pick the first non-WAN global IPv4 interface as LAN.
+    for ifc in "${CANDIDATE_IFACES[@]}"; do
+      if [[ "${ifc}" != "${WAN_IFACE}" ]]; then
+        LAN_IFACE="${ifc}"
+        break
+      fi
+    done
+    LAN_IFACE="${LAN_IFACE:-${WAN_IFACE}}"
+  fi
+fi
+
+if [[ -z "${LAN_IFACE}" || -z "${WAN_IFACE}" ]]; then
+  echo "ERROR: Could not auto-detect network interfaces. Set LAN_IFACE and WAN_IFACE explicitly." >&2
+  exit 1
+fi
+
+for ifc in "${LAN_IFACE}" "${WAN_IFACE}"; do
+  if ! ip link show "${ifc}" >/dev/null 2>&1; then
+    echo "ERROR: Network interface '${ifc}' does not exist." >&2
+    exit 1
+  fi
+done
+
+if [[ "${LAN_IFACE}" == "${WAN_IFACE}" ]]; then
+  NIC_MODE="single-nic (LAN == WAN on ${LAN_IFACE})"
+else
+  NIC_MODE="dual-nic (LAN=${LAN_IFACE}, WAN=${WAN_IFACE})"
+fi
+echo "[0/4] Detected gateway mode: ${NIC_MODE}"
 
 echo "[1/4] Enabling Linux IPv4 forwarding, disabling rp_filter and ICMP redirects on ${LAN_IFACE}..."
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
@@ -55,14 +103,14 @@ table inet moderator {
 }
 EOF
 
-echo "[4/4] Done!"
+echo "[4/4] Done! (${NIC_MODE})"
 echo ""
 echo "Start Moderator on this gateway with:"
 echo "  sudo ./bin/moderator --config config.yaml --ebpf --iface ${LAN_IFACE}"
 echo ""
 echo "Ensure config.yaml has:"
 echo "  ebpf.enabled: true"
-echo "  ebpf.interface: ${LAN_IFACE}"
+echo "  ebpf.interface: auto   # or ${LAN_IFACE}"
 echo "  ebpf.proxy_mark: ${PROXY_MARK}"
 echo "  proxy.transparent_http_addr: \":${HTTP_TPROXY_PORT}\""
 echo "  proxy.transparent_https_addr: \":${HTTPS_TPROXY_PORT}\""

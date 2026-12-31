@@ -163,7 +163,7 @@ func Default() *Config {
 		DataDir: "./data",
 		EBPF: EBPFConfig{
 			Enabled:       false,
-			Interface:     "eth0",
+			Interface:     "auto",
 			AttachXDP:     true,
 			AttachTC:      true,
 			ProxyMark:     1,

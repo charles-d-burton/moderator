@@ -6,7 +6,7 @@ data_dir: ./data
 # Linux gateway eBPF fast-path (requires Linux + CAP_BPF + CAP_NET_ADMIN)
 ebpf:
   enabled: false             # Set true on Linux gateway server
-  interface: eth1            # LAN-facing interface serving student devices
+  interface: auto            # "auto" detects single-NIC (LAN==WAN) or dual-NIC LAN interface, or specify e.g. eth1
   attach_xdp: true           # Drop blacklisted IPs at NIC driver level (XDP)
   attach_tc: true            # Transparently mark HTTP/HTTPS for TPROXY & bypass whitelisted IPs
   proxy_mark: 1              # Must match deploy/gateway-setup.sh policy routing fwmark
