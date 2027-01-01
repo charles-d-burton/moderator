@@ -94,6 +94,40 @@ func (s *Server) SetAgentGatewayConfig(cfg config.AgentGatewayConfig) {
 	s.agentCfg = cfg
 }
 
+// SyncWireGuardPeers restores all persisted enrolled endpoint peers from SQLite
+// into the Linux WireGuard interface on startup so student laptops stay connected
+// even after server restarts or wg0 recreation.
+func (s *Server) SyncWireGuardPeers(ctx context.Context) {
+	if s.agentCfg.WGInterface == "" {
+		return
+	}
+	wgBin, err := exec.LookPath("wg")
+	if err != nil {
+		return
+	}
+	peers, err := s.store.ListDevicePeersScoped(ctx, store.User{Role: store.RoleAdmin})
+	if err != nil || len(peers) == 0 {
+		return
+	}
+	synced := 0
+	for _, p := range peers {
+		if err := s.applyWGPeer(wgBin, p.PublicKey, p.TunnelIP); err == nil {
+			synced++
+		}
+	}
+	if synced > 0 {
+		s.logger.Info("restored enrolled WireGuard peers from SQLite", "interface", s.agentCfg.WGInterface, "peers", synced)
+	}
+}
+
+func (s *Server) applyWGPeer(wgBin, pubKey, tunnelIP string) error {
+	allowedIPs := tunnelIP + "/32"
+	if ip6 := classroom.DerivedTunnelIPv6(tunnelIP); ip6 != "" {
+		allowedIPs += "," + ip6 + "/128"
+	}
+	return exec.Command(wgBin, "set", s.agentCfg.WGInterface, "peer", pubKey, "allowed-ips", allowedIPs).Run()
+}
+
 func (s *Server) Handler() http.Handler {
 	return s.mux
 }
@@ -750,11 +784,7 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 	// Best-effort live dual-stack WireGuard peer registration on the Linux gateway when `wg` is present.
 	if s.agentCfg.WGInterface != "" {
 		if wgBin, err := exec.LookPath("wg"); err == nil {
-			allowedIPs := peer.TunnelIP + "/32"
-			if tunnelIP6 != "" {
-				allowedIPs += "," + tunnelIP6 + "/128"
-			}
-			_ = exec.Command(wgBin, "set", s.agentCfg.WGInterface, "peer", peer.PublicKey, "allowed-ips", allowedIPs).Run()
+			_ = s.applyWGPeer(wgBin, peer.PublicKey, peer.TunnelIP)
 		}
 	}
 

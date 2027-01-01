@@ -139,13 +139,31 @@ func (m *Manager) applyLinux(ctx context.Context, spec Spec) error {
 
 	// 2. Pin a host bypass route (/32 or /128) for the Moderator gateway endpoint via the
 	// physical NIC so WireGuard UDP packets never loop into the TUN interface.
+	// Inspect `ip route get <endpoint>` first so same-LAN gateways route directly on-link
+	// (avoiding router hairpins), while remote gateways route via the physical default gateway.
 	if spec.EndpointIP != nil {
-		if spec.EndpointIP.To4() != nil && m.origGateway != "" && m.origDev != "" {
-			if err := runCmd(ctx, "ip", "-4", "route", "replace", spec.EndpointIP.String()+"/32", "via", m.origGateway, "dev", m.origDev); err != nil {
-				return err
+		if spec.EndpointIP.To4() != nil {
+			gw, dev := resolveLinuxRoute(ctx, "-4", spec.EndpointIP.String(), m.origGateway, m.origDev)
+			if dev != "" {
+				if gw != "" {
+					if err := runCmd(ctx, "ip", "-4", "route", "replace", spec.EndpointIP.String()+"/32", "via", gw, "dev", dev); err != nil {
+						return err
+					}
+				} else {
+					if err := runCmd(ctx, "ip", "-4", "route", "replace", spec.EndpointIP.String()+"/32", "dev", dev); err != nil {
+						return err
+					}
+				}
 			}
-		} else if spec.EndpointIP.To4() == nil && m.origGateway6 != "" && m.origDev6 != "" {
-			_ = runCmd(ctx, "ip", "-6", "route", "replace", spec.EndpointIP.String()+"/128", "via", m.origGateway6, "dev", m.origDev6)
+		} else {
+			gw6, dev6 := resolveLinuxRoute(ctx, "-6", spec.EndpointIP.String(), m.origGateway6, m.origDev6)
+			if dev6 != "" {
+				if gw6 != "" {
+					_ = runCmd(ctx, "ip", "-6", "route", "replace", spec.EndpointIP.String()+"/128", "via", gw6, "dev", dev6)
+				} else {
+					_ = runCmd(ctx, "ip", "-6", "route", "replace", spec.EndpointIP.String()+"/128", "dev", dev6)
+				}
+			}
 		}
 	}
 
@@ -254,6 +272,26 @@ func (m *Manager) applyWindows(ctx context.Context, spec Spec) error {
 	}
 	m.applied = true
 	return nil
+}
+
+func resolveLinuxRoute(ctx context.Context, family, ipStr, fallbackGW, fallbackDev string) (gw, dev string) {
+	out, err := exec.CommandContext(ctx, "ip", family, "route", "get", ipStr).Output()
+	if err != nil {
+		return fallbackGW, fallbackDev
+	}
+	fields := strings.Fields(string(out))
+	for i := 0; i < len(fields)-1; i++ {
+		if fields[i] == "via" && gw == "" {
+			gw = fields[i+1]
+		}
+		if fields[i] == "dev" && dev == "" {
+			dev = fields[i+1]
+		}
+	}
+	if dev == "" {
+		return fallbackGW, fallbackDev
+	}
+	return gw, dev
 }
 
 func runCmd(ctx context.Context, name string, args ...string) error {

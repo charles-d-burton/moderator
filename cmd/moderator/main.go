@@ -183,6 +183,7 @@ func main() {
 	// 11. Start Role-Based Teacher & Administrator Portal
 	dashSrv := dashboard.NewServer(cfg.Dashboard, st, lists, engine, inspector, authority, ebpfCtrl, proxySrv, authMgr, classSvc, logger)
 	dashSrv.SetAgentGatewayConfig(cfg.Agents)
+	dashSrv.SyncWireGuardPeers(ctx)
 	if err := dashSrv.Start(ctx); err != nil {
 		logger.Error("portal failed to start", "err", err)
 		os.Exit(1)
