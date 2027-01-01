@@ -957,6 +957,9 @@
             <label>Max Content Chars <input id="aiMaxChars" type="number" min="400" max="20000" step="200" placeholder="2400"></label>
             <label>Max LLM Calls / Min <input id="aiMaxCallsMin" type="number" min="0" max="10000" placeholder="60 (0 = unlimited)"></label>
             <label>Daily Token Budget <input id="aiDailyBudget" type="number" min="0" step="10000" placeholder="0 = unlimited"></label>
+            <label>Page Allow TTL <input id="ttlDefault" type="text" placeholder="7d / 30d / 168h"></label>
+            <label>Domain Allow TTL <input id="ttlDomain" type="text" placeholder="14d / 90d / 2w"></label>
+            <label>Blocked Cache TTL <input id="ttlBlocked" type="text" placeholder="6h / 1d"></label>
           </div>
           <label class="row" style="margin-bottom:0.75rem;gap:0.55rem;cursor:pointer;font-size:0.9rem">
             <input id="aiPreFilter" type="checkbox" style="width:auto;margin:0">
@@ -1456,6 +1459,11 @@ async function loadAI() {
   document.getElementById("aiMaxCallsMin").value = c.max_calls_per_minute ?? 60;
   document.getElementById("aiDailyBudget").value = c.daily_token_budget ?? 0;
   document.getElementById("aiPreFilter").checked = d.local_pre_filter !== false;
+  if (d.cache_ttls) {
+    document.getElementById("ttlDefault").value = d.cache_ttls.default_cache_ttl || "7d";
+    document.getElementById("ttlDomain").value = d.cache_ttls.domain_cache_ttl || "14d";
+    document.getElementById("ttlBlocked").value = d.cache_ttls.blocked_cache_ttl || "6h";
+  }
   document.getElementById("aiActiveBadge").textContent = "Active: " + (d.active_name || c.provider);
   document.getElementById("aiKeyLabel").textContent = d.has_api_key ? "API Key (saved)" : "API Key";
 }
@@ -1477,7 +1485,10 @@ async function saveAI() {
         max_content_chars: Number(document.getElementById("aiMaxChars").value || 2400),
         max_calls_per_minute: Number(document.getElementById("aiMaxCallsMin").value || 0),
         daily_token_budget: Number(document.getElementById("aiDailyBudget").value || 0),
-        local_pre_filter: document.getElementById("aiPreFilter").checked
+        local_pre_filter: document.getElementById("aiPreFilter").checked,
+        default_cache_ttl: document.getElementById("ttlDefault").value.trim(),
+        domain_cache_ttl: document.getElementById("ttlDomain").value.trim(),
+        blocked_cache_ttl: document.getElementById("ttlBlocked").value.trim()
       })
     });
     document.getElementById("aiKey").value = "";

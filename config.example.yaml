@@ -53,6 +53,12 @@ ai:
   # max_calls_per_minute: 60 # Rate cap before graceful fallback to local heuristic (0 = unlimited)
   # daily_token_budget: 0    # Optional daily UTC token cap (0 = unlimited)
 
+# Optional verdict cache lifetimes (supports w=weeks, d=days, h=hours, m=minutes).
+# policy:
+#   default_cache_ttl: "7d"  # Allowed pages & individual YouTube/Twitch/Vimeo videos
+#   domain_cache_ttl: "14d"  # Allowed single-purpose domains (e.g. "30d", "90d", "4w")
+#   blocked_cache_ttl: "6h"  # Blocked pages (e.g. "6h", "1d")
+
 # Teacher & Administrator Portal authentication.
 # Local admin login works out of the box (set MODERATOR_ADMIN_PASSWORD in env
 # or override bootstrap_admin below). Add any OIDC/OAuth2 SSO providers you use.

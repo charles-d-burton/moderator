@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -284,8 +286,8 @@ func Default() *Config {
 			Feeds:        nil,
 		},
 		Policy: PolicyConfig{
-			DefaultCacheTTL:        "168h",
-			DomainCacheTTL:         "336h",
+			DefaultCacheTTL:        "7d",
+			DomainCacheTTL:         "14d",
 			BlockedCacheTTL:        "6h",
 			FailClosed:             true,
 			MinConfidenceToAllow:   0.65,
@@ -436,24 +438,105 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// ParseDurationExtended parses Go duration strings extended with day ("d", "day", "days")
+// and week ("w", "wk", "week", "weeks") units, e.g. "7d", "30d", "1.5d", "2w", "1w2d12h", "6h".
+func ParseDurationExtended(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	// Fast path: standard Go duration (h, m, s, ms, us, ns) with no d/w units.
+	if !strings.ContainsAny(s, "dw") {
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return 0, err
+		}
+		if d <= 0 {
+			return 0, fmt.Errorf("duration must be positive: %q", raw)
+		}
+		return d, nil
+	}
+
+	var total time.Duration
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		numStart := i
+		dots := 0
+		for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+			if s[i] == '.' {
+				dots++
+				if dots > 1 {
+					return 0, fmt.Errorf("invalid duration number in %q", raw)
+				}
+			}
+			i++
+		}
+		if i == numStart {
+			return 0, fmt.Errorf("expected number in duration %q", raw)
+		}
+		val, err := strconv.ParseFloat(s[numStart:i], 64)
+		if err != nil || val < 0 {
+			return 0, fmt.Errorf("invalid duration value in %q", raw)
+		}
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		unitStart := i
+		for i < len(s) && s[i] >= 'a' && s[i] <= 'z' {
+			i++
+		}
+		unit := s[unitStart:i]
+		switch unit {
+		case "w", "wk", "wks", "week", "weeks":
+			total += time.Duration(val * float64(7*24*time.Hour))
+		case "d", "day", "days":
+			total += time.Duration(val * float64(24*time.Hour))
+		case "h", "hr", "hrs", "hour", "hours":
+			total += time.Duration(val * float64(time.Hour))
+		case "m", "min", "mins", "minute", "minutes":
+			total += time.Duration(val * float64(time.Minute))
+		case "s", "sec", "secs", "second", "seconds":
+			total += time.Duration(val * float64(time.Second))
+		case "ms":
+			total += time.Duration(val * float64(time.Millisecond))
+		case "us", "µs":
+			total += time.Duration(val * float64(time.Microsecond))
+		case "ns":
+			total += time.Duration(val * float64(time.Nanosecond))
+		default:
+			return 0, fmt.Errorf("unknown duration unit %q in %q (use w, d, h, m, s)", unit, raw)
+		}
+	}
+	if total <= 0 {
+		return 0, fmt.Errorf("duration must be positive: %q", raw)
+	}
+	return total, nil
+}
+
 func (c *PolicyConfig) DefaultCacheDuration() time.Duration {
-	d, err := time.ParseDuration(c.DefaultCacheTTL)
+	d, err := ParseDurationExtended(c.DefaultCacheTTL)
 	if err != nil || d <= 0 {
-		return 168 * time.Hour
+		return 7 * 24 * time.Hour
 	}
 	return d
 }
 
 func (c *PolicyConfig) DomainCacheDuration() time.Duration {
-	d, err := time.ParseDuration(c.DomainCacheTTL)
+	d, err := ParseDurationExtended(c.DomainCacheTTL)
 	if err != nil || d <= 0 {
-		return 336 * time.Hour
+		return 14 * 24 * time.Hour
 	}
 	return d
 }
 
 func (c *PolicyConfig) BlockedCacheDuration() time.Duration {
-	d, err := time.ParseDuration(c.BlockedCacheTTL)
+	d, err := ParseDurationExtended(c.BlockedCacheTTL)
 	if err != nil || d <= 0 {
 		return 6 * time.Hour
 	}
@@ -461,7 +544,7 @@ func (c *PolicyConfig) BlockedCacheDuration() time.Duration {
 }
 
 func (c *BlocklistConfig) SyncDuration() time.Duration {
-	d, err := time.ParseDuration(c.SyncInterval)
+	d, err := ParseDurationExtended(c.SyncInterval)
 	if err != nil || d <= 0 {
 		return 6 * time.Hour
 	}

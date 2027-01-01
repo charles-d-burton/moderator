@@ -74,3 +74,37 @@ func TestDetectDNSUpstreamsSkipsLoopback(t *testing.T) {
 		t.Fatalf("expected [10.0.0.2:53], got %v", got)
 	}
 }
+
+func TestParseDurationExtendedSupportsDaysAndWeeks(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int64 // hours
+	}{
+		{"7d", 168},
+		{"30d", 720},
+		{"90days", 2160},
+		{"1.5d", 36},
+		{"2w", 336},
+		{"1w2d12h", 228},
+		{"6h", 6},
+	}
+	for _, tc := range cases {
+		got, err := ParseDurationExtended(tc.in)
+		if err != nil {
+			t.Fatalf("ParseDurationExtended(%q) unexpected error: %v", tc.in, err)
+		}
+		if int64(got.Hours()) != tc.want {
+			t.Errorf("ParseDurationExtended(%q) = %v, want %dh", tc.in, got, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "0d", "-5d", "10x", "days"} {
+		if _, err := ParseDurationExtended(bad); err == nil {
+			t.Errorf("ParseDurationExtended(%q) expected error, got nil", bad)
+		}
+	}
+
+	p := PolicyConfig{DefaultCacheTTL: "30d", DomainCacheTTL: "90d", BlockedCacheTTL: "1d"}
+	if p.DefaultCacheDuration().Hours() != 720 || p.DomainCacheDuration().Hours() != 2160 || p.BlockedCacheDuration().Hours() != 24 {
+		t.Fatalf("unexpected policy durations: %v / %v / %v", p.DefaultCacheDuration(), p.DomainCacheDuration(), p.BlockedCacheDuration())
+	}
+}

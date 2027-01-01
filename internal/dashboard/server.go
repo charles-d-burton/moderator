@@ -1131,6 +1131,7 @@ func (s *Server) handleGetAIConfig(w http.ResponseWriter, _ *http.Request) {
 		"local_pre_filter": cfg.LocalPreFilterEnabled(),
 		"has_api_key":      hasKey,
 		"active_name":      s.inspector.Name(),
+		"cache_ttls":       s.engine.CacheTTLs(),
 	})
 }
 
@@ -1150,6 +1151,9 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		LocalPreFilter    *bool  `json:"local_pre_filter"`
 		MaxCallsPerMinute *int   `json:"max_calls_per_minute"`
 		DailyTokenBudget  *int64 `json:"daily_token_budget"`
+		DefaultCacheTTL   string `json:"default_cache_ttl"`
+		DomainCacheTTL    string `json:"domain_cache_ttl"`
+		BlockedCacheTTL   string `json:"blocked_cache_ttl"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -1206,6 +1210,17 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		cur.DailyTokenBudget = *body.DailyTokenBudget
 	}
 
+	if body.DefaultCacheTTL != "" || body.DomainCacheTTL != "" || body.BlockedCacheTTL != "" {
+		updatedTTLs, err := s.engine.UpdateCacheTTLs(body.DefaultCacheTTL, body.DomainCacheTTL, body.BlockedCacheTTL)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if raw, err := json.Marshal(updatedTTLs); err == nil {
+			_ = s.store.SetSetting(r.Context(), "policy_ttls", string(raw))
+		}
+	}
+
 	if err := s.inspector.UpdateConfig(cur); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1239,6 +1254,7 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		"max_calls_per_minute": cur.MaxCallsPerMinute,
 		"daily_token_budget":   cur.DailyTokenBudget,
 		"cleared_verdicts":     clearedVerdicts,
+		"cache_ttls":           s.engine.CacheTTLs(),
 	})
 }
 

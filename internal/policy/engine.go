@@ -141,6 +141,22 @@ type flightDone struct {
 //
 // Concurrent AI evaluations for the same URL are coalesced via a channel-based
 // CSP coordinator goroutine (zero mutexes anywhere).
+type cacheTTLState struct {
+	DefaultTTL string `json:"default_cache_ttl"`
+	DomainTTL  string `json:"domain_cache_ttl"`
+	BlockedTTL string `json:"blocked_cache_ttl"`
+	defaultDur time.Duration
+	domainDur  time.Duration
+	blockedDur time.Duration
+}
+
+// CacheTTLSettings holds the active cache TTL strings (supporting d, w, h, m, s).
+type CacheTTLSettings struct {
+	DefaultCacheTTL string `json:"default_cache_ttl"`
+	DomainCacheTTL  string `json:"domain_cache_ttl"`
+	BlockedCacheTTL string `json:"blocked_cache_ttl"`
+}
+
 type Engine struct {
 	cfg              config.PolicyConfig
 	aiCfg            config.AIConfig
@@ -154,6 +170,7 @@ type Engine struct {
 	l1Size           atomic.Int64
 	contentHashCache sync.Map // sha256(domain+content) -> *cachedVerdict (bounded at 8192)
 	contentHashSize  atomic.Int64
+	ttls             atomic.Pointer[cacheTTLState]
 	budget           lockFreeBudget
 	Counters         LiveCounters
 }
@@ -183,8 +200,66 @@ func NewEngine(
 		logger:    logger,
 		flightCh:  make(chan flightReq, 64),
 	}
+	e.ttls.Store(&cacheTTLState{
+		DefaultTTL: nonEmptyOr(cfg.DefaultCacheTTL, "7d"),
+		DomainTTL:  nonEmptyOr(cfg.DomainCacheTTL, "14d"),
+		BlockedTTL: nonEmptyOr(cfg.BlockedCacheTTL, "6h"),
+		defaultDur: cfg.DefaultCacheDuration(),
+		domainDur:  cfg.DomainCacheDuration(),
+		blockedDur: cfg.BlockedCacheDuration(),
+	})
 	go e.runFlightCoordinator()
 	return e
+}
+
+func nonEmptyOr(s, fallback string) string {
+	if strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	return fallback
+}
+
+// CacheTTLs returns the active page, domain, and blocked cache TTL strings lock-free.
+func (e *Engine) CacheTTLs() CacheTTLSettings {
+	st := e.ttls.Load()
+	return CacheTTLSettings{
+		DefaultCacheTTL: st.DefaultTTL,
+		DomainCacheTTL:  st.DomainTTL,
+		BlockedCacheTTL: st.BlockedTTL,
+	}
+}
+
+// UpdateCacheTTLs validates and atomically updates cache TTLs (supporting days "7d",
+// weeks "2w", hours "6h", etc.) without restarting Moderator.
+func (e *Engine) UpdateCacheTTLs(defaultTTL, domainTTL, blockedTTL string) (CacheTTLSettings, error) {
+	cur := e.ttls.Load()
+	next := *cur
+	if s := strings.TrimSpace(defaultTTL); s != "" {
+		d, err := config.ParseDurationExtended(s)
+		if err != nil {
+			return CacheTTLSettings{}, fmt.Errorf("invalid default_cache_ttl %q: %w", s, err)
+		}
+		next.DefaultTTL = s
+		next.defaultDur = d
+	}
+	if s := strings.TrimSpace(domainTTL); s != "" {
+		d, err := config.ParseDurationExtended(s)
+		if err != nil {
+			return CacheTTLSettings{}, fmt.Errorf("invalid domain_cache_ttl %q: %w", s, err)
+		}
+		next.DomainTTL = s
+		next.domainDur = d
+	}
+	if s := strings.TrimSpace(blockedTTL); s != "" {
+		d, err := config.ParseDurationExtended(s)
+		if err != nil {
+			return CacheTTLSettings{}, fmt.Errorf("invalid blocked_cache_ttl %q: %w", s, err)
+		}
+		next.BlockedTTL = s
+		next.blockedDur = d
+	}
+	e.ttls.Store(&next)
+	return e.CacheTTLs(), nil
 }
 
 // WarmCache pre-loads unexpired remembered verdicts from SQLite into the lock-free
@@ -703,11 +778,12 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 		scope = "page"
 	}
 
-	ttl := e.cfg.DefaultCacheDuration()
+	activeTTLs := e.ttls.Load()
+	ttl := activeTTLs.defaultDur
 	if action == ActionBlock {
-		ttl = e.cfg.BlockedCacheDuration()
+		ttl = activeTTLs.blockedDur
 	} else if scope == "domain" {
-		ttl = e.cfg.DomainCacheDuration()
+		ttl = activeTTLs.domainDur
 	}
 	if dec.SuggestedTTLSeconds > 60 {
 		suggested := time.Duration(dec.SuggestedTTLSeconds) * time.Second
@@ -762,7 +838,7 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 				Confidence: dec.Confidence,
 				Reason:     fmt.Sprintf("Auto-remembered domain after %d consistently approved pages (%s)", allowedCnt, dec.Category),
 				Scope:      "domain",
-				ExpiresAt:  time.Now().UTC().Add(e.cfg.DomainCacheDuration()),
+				ExpiresAt:  time.Now().UTC().Add(activeTTLs.domainDur),
 			}
 			_ = e.store.SaveVerdict(ctx, domVerdict)
 			e.putL1(domVerdict)

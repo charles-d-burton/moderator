@@ -155,8 +155,14 @@ func main() {
 	}
 	logger.Info("AI inspector ready", "provider", inspector.Name(), "grade_level", cfg.AI.GradeLevel)
 
-	// 7. Initialize Policy Engine, seed default school rules, & pre-warm verdict memory
+	// 7. Initialize Policy Engine, restore portal-saved cache TTLs, seed default rules, & pre-warm verdict memory
 	engine := policy.NewEngine(cfg.Policy, cfg.AI, st, lists, inspector, logger)
+	if savedTTLs, err := st.GetSetting(ctx, "policy_ttls"); err == nil && savedTTLs != "" {
+		var ttls policy.CacheTTLSettings
+		if jerr := json.Unmarshal([]byte(savedTTLs), &ttls); jerr == nil {
+			_, _ = engine.UpdateCacheTTLs(ttls.DefaultCacheTTL, ttls.DomainCacheTTL, ttls.BlockedCacheTTL)
+		}
+	}
 	if err := engine.SeedInitialRules(ctx); err != nil {
 		logger.Warn("failed seeding initial rules", "err", err)
 	}
