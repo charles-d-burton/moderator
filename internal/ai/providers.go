@@ -619,7 +619,7 @@ func (h *HeuristicInspector) Inspect(_ context.Context, page PageSnapshot) (Deci
 		{"adult", []string{"porn", "xxx", "nsfw", "explicit adult", "onlyfans", "adult videos", "18+ only"}},
 		{"gambling", []string{"online casino", "sports betting", "slot machine", "blackjack real money", "poker jackpot", "betting odds"}},
 		{"malware", []string{"crack keygen", "free hack tool", "ddos booter", "phishing kit", "ransomware", "unblocked proxy bypass"}},
-		{"gaming", []string{"unblocked games", "play free arcade games", "browser shooter game", "cheat codes", "play now free online game"}},
+		{"gaming", []string{"unblocked games", "play free arcade games", "browser shooter game", "cheat codes", "play now free online game", "category: gaming", "video game review", "game review", "gameplay", "let's play", "playthrough"}},
 	}
 
 	for _, sig := range blockSignals {

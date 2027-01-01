@@ -242,3 +242,34 @@ func TestTokenOptimizationExtractorAndProviders(t *testing.T) {
 		t.Errorf("expected HeuristicInspector to allow cnn.com as news, got dec=%+v err=%v", d, err)
 	}
 }
+
+func TestYouTubeMetadataExtractionJSONAndHTML(t *testing.T) {
+	innerTubeJSON := `{
+		"responseContext": {"visitorData": "` + strings.Repeat("tracking_junk_", 300) + `"},
+		"videoDetails": {
+			"videoId": "gameRev1234",
+			"title": "Elden Ring DLC Full Video Game Review",
+			"author": "GameSpot",
+			"shortDescription": "Our full gameplay review of the new expansion.",
+			"keywords": ["video game", "gaming", "review", "rpg"]
+		},
+		"microformat": {
+			"playerMicroformatRenderer": {
+				"category": "Gaming"
+			}
+		}
+	}`
+	snap := ExtractPage("https://www.youtube.com/watch?v=gameRev1234", "www.youtube.com", "application/json", 200, []byte(innerTubeJSON), 2400)
+	if !snap.HasVideoMeta || snap.Title != "Elden Ring DLC Full Video Game Review" {
+		t.Fatalf("failed to extract YouTube InnerTube metadata: %+v", snap)
+	}
+	if snap.OGType != "video:Gaming" || !strings.Contains(snap.TextExcerpt, "Category: Gaming") || !strings.Contains(snap.TextExcerpt, "Channel: GameSpot") {
+		t.Errorf("unexpected YouTube excerpt/type: og=%q excerpt=%q", snap.OGType, snap.TextExcerpt)
+	}
+
+	watchHTML := `<!doctype html><html><head><title>YouTube</title></head><body><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"mathLec1234","title":"Vectors | Essence of linear algebra","author":"3Blue1Brown","shortDescription":"An educational visual introduction to vectors and linear algebra."},"microformat":{"playerMicroformatRenderer":{"category":"Education"}}};</script></body></html>`
+	snap2 := ExtractPage("https://www.youtube.com/watch?v=mathLec1234", "www.youtube.com", "text/html", 200, []byte(watchHTML), 2400)
+	if !snap2.HasVideoMeta || snap2.Title != "Vectors | Essence of linear algebra" || snap2.OGType != "video:Education" {
+		t.Fatalf("failed to extract ytInitialPlayerResponse from HTML: %+v", snap2)
+	}
+}

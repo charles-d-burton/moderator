@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -419,5 +420,65 @@ func TestProxySkipsLLMForNonPageNoiseAndStaticAssets(t *testing.T) {
 	_ = resp.Body.Close()
 	if calls := llmCalls.Load(); calls != 1 {
 		t.Fatalf("expected 1 LLM call for real HTML article, got %d", calls)
+	}
+}
+
+func TestYouTubeSPAPerVideoPlayerInspectionAllowAndBlock(t *testing.T) {
+	// Mock YouTube origin serving /youtubei/v1/player for two different videos on the EXACT same URL path!
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody struct {
+			VideoID string `json:"videoId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		w.Header().Set("Content-Type", "application/json")
+		switch reqBody.VideoID {
+		case "mathVid1234":
+			_, _ = io.WriteString(w, `{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"mathVid1234","title":"Calculus Lecture: Derivatives","author":"MIT OpenCourseWare","shortDescription":"University calculus educational lecture on derivatives."},"microformat":{"playerMicroformatRenderer":{"category":"Education"}}}`)
+		case "gameVid9999":
+			_, _ = io.WriteString(w, `{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"gameVid9999","title":"Top 10 Video Game Reviews & Gameplay","author":"ArcadeHub","shortDescription":"Full video game review and gameplay walkthrough."},"microformat":{"playerMicroformatRenderer":{"category":"Gaming"}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	schoolCA, _ := ca.LoadOrCreate(config.CAConfig{})
+	lists := blocklist.NewManager(config.BlocklistConfig{}, st, nil)
+	aiCfg := config.AIConfig{Provider: "heuristic", MaxContentChars: 2400}
+	ins, _ := ai.NewConfigurableInspector(aiCfg)
+	eng := policy.NewEngine(config.Default().Policy, aiCfg, st, lists, ins, nil)
+
+	proxyCfg := config.Default().Proxy
+	proxyCfg.ExplicitAddr = ""
+	proxySrv := NewServer(proxyCfg, aiCfg, schoolCA, lists, eng, nil)
+
+	// Invoke handleInspectedHTTP directly with Host=www.youtube.com pointing upstream at our mock origin.
+	originURL, _ := url.Parse(origin.URL)
+	proxySrv.SetUpstreamTransport(&http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", originURL.Host)
+		},
+	})
+
+	// 1. Educational video via SPA POST /youtubei/v1/player -> ALLOWED!
+	req1, _ := http.NewRequest(http.MethodPost, "http://www.youtube.com/youtubei/v1/player?prettyPrint=false", strings.NewReader(`{"videoId":"mathVid1234"}`))
+	req1.Host = "www.youtube.com"
+	req1.RemoteAddr = "10.100.0.15:12345"
+	rec1 := httptest.NewRecorder()
+	proxySrv.handleInspectedHTTP(rec1, req1, "http", "www.youtube.com")
+	if rec1.Code != http.StatusOK || rec1.Header().Get("X-Moderator-Verdict") != "allow" || !strings.Contains(rec1.Body.String(), `"status":"OK"`) {
+		t.Fatalf("expected educational YouTube video allowed, got code=%d verdict=%q body=%s", rec1.Code, rec1.Header().Get("X-Moderator-Verdict"), rec1.Body.String())
+	}
+
+	// 2. Gaming video via the EXACT SAME SPA POST /youtubei/v1/player URL -> MUST NOT hit mathVid1234's cache; MUST BLOCK with UNPLAYABLE JSON!
+	req2, _ := http.NewRequest(http.MethodPost, "http://www.youtube.com/youtubei/v1/player?prettyPrint=false", strings.NewReader(`{"videoId":"gameVid9999"}`))
+	req2.Host = "www.youtube.com"
+	req2.RemoteAddr = "10.100.0.15:12345"
+	rec2 := httptest.NewRecorder()
+	proxySrv.handleInspectedHTTP(rec2, req2, "http", "www.youtube.com")
+	if rec2.Header().Get("X-Moderator-Verdict") != "block" || !strings.Contains(rec2.Body.String(), `"status":"ERROR"`) || !strings.Contains(rec2.Body.String(), "Blocked by Moderator") {
+		t.Fatalf("expected gaming YouTube video blocked inside SPA player, got code=%d verdict=%q body=%s", rec2.Code, rec2.Header().Get("X-Moderator-Verdict"), rec2.Body.String())
 	}
 }

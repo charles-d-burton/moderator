@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -475,16 +476,33 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	domain := blocklist.NormalizeDomain(hostOnly)
 	fullURL := fmt.Sprintf("%s://%s%s", scheme, hostHeader, r.URL.RequestURI())
 
+	// YouTube SPA & Shorts per-video inspection:
+	// YouTube plays videos inside its SPA via POST /youtubei/v1/player (and
+	// /youtubei/v1/reel/reel_item_watch) with videoId inside the JSON body rather
+	// than the URL. Extract videoId so every individual video gets its own
+	// canonical cache key (`https://www.youtube.com/watch?v=<videoId>`) shared
+	// across direct /watch loads, /shorts loads, and in-page SPA clicks!
+	policyURL := fullURL
+	isYTPlayer := false
+	if ytID, isPlayer := extractYouTubeVideoTarget(domain, r); ytID != "" {
+		policyURL = "https://www.youtube.com/watch?v=" + ytID
+		isYTPlayer = isPlayer
+	}
+
 	// Stages 1-3: Blacklist -> Whitelist -> Cached Verdict / Teacher Override.
-	pre := s.engine.PreCheck(r.Context(), domain, fullURL)
+	pre := s.engine.PreCheck(r.Context(), domain, policyURL)
 	switch pre.Action {
 	case policy.ActionBlock:
-		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, fullURL, pre, time.Since(start))
-		s.writeBlockResponse(w, fullURL, domain, pre)
+		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, policyURL, pre, time.Since(start))
+		if isYTPlayer {
+			s.writeYouTubePlayerBlockResponse(w, pre)
+		} else {
+			s.writeBlockResponse(w, policyURL, domain, pre)
+		}
 		return
 
 	case policy.ActionAllow:
-		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, fullURL, pre, time.Since(start))
+		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, policyURL, pre, time.Since(start))
 		s.forwardDirect(w, r, scheme, hostHeader)
 		return
 	}
@@ -529,7 +547,7 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	// window so slow AI calls show a calm "Checking this page..." interstitial instead
 	// of leaving the student staring at a hung blank tab.
 	if s.cfg.InspectInterstitialEnabled && isBrowserHTMLNavigation(r) {
-		s.handleAsyncBrowserInspection(w, r, scheme, hostHeader, domain, fullURL, pre.URLKey, clientIP, studentID, studentEmail, start)
+		s.handleAsyncBrowserInspection(w, r, scheme, hostHeader, domain, fullURL, policyURL, pre.URLKey, clientIP, studentID, studentEmail, start)
 		return
 	}
 
@@ -563,6 +581,10 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	if maxInspect <= 0 {
 		maxInspect = 512 * 1024
 	}
+	// YouTube player JSON and /watch HTML pages often exceed 512KB before ytInitialPlayerResponse.
+	if isYouTubeHost(domain) && maxInspect < 1536*1024 {
+		maxInspect = 1536 * 1024
+	}
 	bufBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInspect))
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		http.Error(w, "Error reading upstream body", http.StatusBadGateway)
@@ -593,12 +615,16 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 		return
 	}
 
-	snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.engine.MaxContentChars())
+	snap := ai.ExtractPage(policyURL, domain, ct, resp.StatusCode, inspectBody, s.engine.MaxContentChars())
 	res := s.engine.EvaluateWithAI(r.Context(), snap)
-	s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, fullURL, res, time.Since(start))
+	s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, policyURL, res, time.Since(start))
 
 	if res.Action != policy.ActionAllow {
-		s.writeBlockResponse(w, fullURL, domain, res)
+		if isYTPlayer {
+			s.writeYouTubePlayerBlockResponse(w, res)
+		} else {
+			s.writeBlockResponse(w, policyURL, domain, res)
+		}
 		return
 	}
 
@@ -719,7 +745,7 @@ func (s *Server) copyResponseHeaders(dst, src http.Header) {
 func (s *Server) handleAsyncBrowserInspection(
 	w http.ResponseWriter,
 	r *http.Request,
-	scheme, hostHeader, domain, fullURL, urlKey, clientIP string,
+	scheme, hostHeader, domain, fullURL, policyURL, urlKey, clientIP string,
 	studentID int64,
 	studentEmail string,
 	start time.Time,
@@ -774,6 +800,9 @@ func (s *Server) handleAsyncBrowserInspection(
 			if maxInspect <= 0 {
 				maxInspect = 512 * 1024
 			}
+			if isYouTubeHost(domain) && maxInspect < 1536*1024 {
+				maxInspect = 1536 * 1024
+			}
 			bufBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInspect+1))
 			if readErr != nil && !errors.Is(readErr, io.EOF) {
 				return bgInspectOutcome{err: readErr}
@@ -804,9 +833,9 @@ func (s *Server) handleAsyncBrowserInspection(
 					truncated: truncated,
 				}
 			}
-			snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.engine.MaxContentChars())
+			snap := ai.ExtractPage(policyURL, domain, ct, resp.StatusCode, inspectBody, s.engine.MaxContentChars())
 			res := s.engine.EvaluateWithAI(bgCtx, snap)
-			s.engine.RecordAuditForStudent(bgCtx, clientIP, studentID, studentEmail, method, domain, fullURL, res, time.Since(start))
+			s.engine.RecordAuditForStudent(bgCtx, clientIP, studentID, studentEmail, method, domain, policyURL, res, time.Since(start))
 
 			return bgInspectOutcome{
 				res:       res,
@@ -894,6 +923,106 @@ func (s *Server) writeBlockResponse(w http.ResponseWriter, rawURL, domain string
 	w.Header().Set("X-Moderator-Category", res.Category)
 	w.WriteHeader(http.StatusForbidden)
 	_, _ = w.Write(body)
+}
+
+// writeYouTubePlayerBlockResponse returns a native YouTube InnerTube UNPLAYABLE
+// JSON payload so YouTube's SPA player immediately blocks playback and shows
+// Moderator's exact reason inside the video frame.
+func (s *Server) writeYouTubePlayerBlockResponse(w http.ResponseWriter, res policy.Result) {
+	headline := fmt.Sprintf("Blocked by Moderator (%s)", res.Category)
+	payload := map[string]any{
+		"playabilityStatus": map[string]any{
+			"status": "ERROR",
+			"reason": headline + ": " + res.Reason,
+			"errorScreen": map[string]any{
+				"playerErrorMessageRenderer": map[string]any{
+					"reason":    map[string]string{"simpleText": headline},
+					"subreason": map[string]string{"simpleText": res.Reason},
+				},
+			},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Moderator-Verdict", "block")
+	w.Header().Set("X-Moderator-Source", res.Source)
+	w.Header().Set("X-Moderator-Category", res.Category)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func isYouTubeHost(domain string) bool {
+	d := strings.ToLower(domain)
+	return d == "youtube.com" || strings.HasSuffix(d, ".youtube.com") || d == "youtu.be"
+}
+
+// extractYouTubeVideoTarget extracts a canonical YouTube videoId from:
+//   - POST /youtubei/v1/player (SPA video playback)
+//   - POST /youtubei/v1/reel/reel_item_watch (SPA Shorts playback)
+//   - GET /watch?v=<id> or GET /shorts/<id>
+// Returns (videoID, isInnerTubePlayerAPI).
+func extractYouTubeVideoTarget(domain string, r *http.Request) (string, bool) {
+	if !isYouTubeHost(domain) {
+		return "", false
+	}
+	p := r.URL.Path
+	if r.Method == http.MethodPost && (strings.HasPrefix(p, "/youtubei/v1/player") || strings.HasPrefix(p, "/youtubei/v1/reel/reel_item_watch")) {
+		if r.Body == nil {
+			return "", false
+		}
+		reqBody, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+		_ = r.Body.Close()
+		r.Body = io.NopCloser(bytes.NewReader(reqBody))
+		r.ContentLength = int64(len(reqBody))
+		if err != nil || len(reqBody) == 0 {
+			return "", false
+		}
+		var body struct {
+			VideoID       string `json:"videoId"`
+			PlayerRequest struct {
+				VideoID string `json:"videoId"`
+			} `json:"playerRequest"`
+		}
+		if err := json.Unmarshal(reqBody, &body); err == nil {
+			vid := strings.TrimSpace(body.VideoID)
+			if vid == "" {
+				vid = strings.TrimSpace(body.PlayerRequest.VideoID)
+			}
+			if isValidYouTubeID(vid) {
+				return vid, true
+			}
+		}
+		return "", false
+	}
+	if p == "/watch" {
+		if vid := strings.TrimSpace(r.URL.Query().Get("v")); isValidYouTubeID(vid) {
+			return vid, false
+		}
+	}
+	if strings.HasPrefix(p, "/shorts/") {
+		seg := strings.TrimPrefix(p, "/shorts/")
+		if slash := strings.IndexByte(seg, '/'); slash >= 0 {
+			seg = seg[:slash]
+		}
+		if isValidYouTubeID(seg) {
+			return seg, false
+		}
+	}
+	return "", false
+}
+
+func isValidYouTubeID(s string) bool {
+	if len(s) < 6 || len(s) > 24 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) tunnelRaw(clientConn net.Conn, targetAddr string) {
@@ -994,6 +1123,15 @@ func isBrowserNoiseRequest(r *http.Request) bool {
 	}
 	if strings.HasPrefix(p, "/$rpc/") ||
 		strings.Contains(p, "/multi-watch/") ||
+		strings.HasPrefix(p, "/api/stats/") ||
+		strings.HasPrefix(p, "/youtubei/v1/log_event") ||
+		strings.HasPrefix(p, "/youtubei/v1/att/") ||
+		strings.HasPrefix(p, "/youtubei/v1/guide") ||
+		strings.HasPrefix(p, "/youtubei/v1/notification/") ||
+		strings.HasPrefix(p, "/youtubei/v1/account/") ||
+		strings.HasPrefix(p, "/youtubei/v1/updated_metadata") ||
+		strings.HasPrefix(p, "/ptracking") ||
+		strings.HasPrefix(p, "/pcs/activeview") ||
 		strings.HasSuffix(p, "/channel") ||
 		strings.HasSuffix(p, "/generate_204") ||
 		strings.HasSuffix(p, "/complete/search") ||

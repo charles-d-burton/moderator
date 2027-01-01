@@ -2,6 +2,8 @@ package ai
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -21,6 +23,13 @@ func ExtractPage(rawURL, domain, contentType string, statusCode int, body []byte
 	}
 
 	ct := strings.ToLower(contentType)
+	// Dedicated YouTube extractor: parses video title, channel, official YouTube
+	// category (e.g. "Gaming" vs "Education"), tags, and description from both
+	// InnerTube JSON (/youtubei/v1/player) and HTML (ytInitialPlayerResponse).
+	if isYouTubeDomain(domain) && extractYouTubeMetadata(&snap, body, maxChars) {
+		return snap
+	}
+
 	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") || looksLikeHTML(body) {
 		extractHTML(&snap, body, maxChars)
 		return snap
@@ -239,4 +248,158 @@ func nodeText(n *html.Node) string {
 
 func collapseWhitespace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+func isYouTubeDomain(domain string) bool {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	return d == "youtube.com" || strings.HasSuffix(d, ".youtube.com") || d == "youtu.be"
+}
+
+type ytPlayerPayload struct {
+	VideoDetails struct {
+		VideoID          string   `json:"videoId"`
+		Title            string   `json:"title"`
+		Author           string   `json:"author"`
+		ShortDescription string   `json:"shortDescription"`
+		Keywords         []string `json:"keywords"`
+		IsLiveContent    bool     `json:"isLiveContent"`
+	} `json:"videoDetails"`
+	Microformat struct {
+		PlayerMicroformatRenderer struct {
+			Title struct {
+				SimpleText string `json:"simpleText"`
+			} `json:"title"`
+			Description struct {
+				SimpleText string `json:"simpleText"`
+			} `json:"description"`
+			OwnerChannelName string `json:"ownerChannelName"`
+			Category         string `json:"category"`
+		} `json:"playerMicroformatRenderer"`
+	} `json:"microformat"`
+	// Reel/Shorts responses wrap the player payload inside playerResponse.
+	PlayerResponse *ytPlayerPayload `json:"playerResponse"`
+}
+
+func extractYouTubeMetadata(snap *PageSnapshot, body []byte, maxChars int) bool {
+	var rawJSON []byte
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		rawJSON = trimmed
+	} else {
+		rawJSON = extractEmbeddedJSONObject(body, []byte("ytInitialPlayerResponse"))
+	}
+	if len(rawJSON) == 0 {
+		return false
+	}
+
+	var payload ytPlayerPayload
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+		return false
+	}
+	if payload.PlayerResponse != nil && payload.VideoDetails.Title == "" {
+		payload = *payload.PlayerResponse
+	}
+
+	title := collapseWhitespace(payload.VideoDetails.Title)
+	if title == "" {
+		title = collapseWhitespace(payload.Microformat.PlayerMicroformatRenderer.Title.SimpleText)
+	}
+	author := collapseWhitespace(payload.VideoDetails.Author)
+	if author == "" {
+		author = collapseWhitespace(payload.Microformat.PlayerMicroformatRenderer.OwnerChannelName)
+	}
+	category := collapseWhitespace(payload.Microformat.PlayerMicroformatRenderer.Category)
+	desc := collapseWhitespace(payload.VideoDetails.ShortDescription)
+	if desc == "" {
+		desc = collapseWhitespace(payload.Microformat.PlayerMicroformatRenderer.Description.SimpleText)
+	}
+	if title == "" && desc == "" && category == "" {
+		return false
+	}
+
+	snap.HasVideoMeta = true
+	snap.Title = truncateStr(title, 200)
+	if author != "" {
+		snap.SiteName = truncateStr("YouTube — "+author, 120)
+	} else {
+		snap.SiteName = "YouTube"
+	}
+	if category != "" {
+		snap.OGType = "video:" + category
+	} else {
+		snap.OGType = "video"
+	}
+	snap.MetaDescription = truncateStr(desc, 360)
+
+	var b strings.Builder
+	b.WriteString("YouTube Video")
+	if category != "" {
+		fmt.Fprintf(&b, " | Category: %s", category)
+	}
+	if author != "" {
+		fmt.Fprintf(&b, " | Channel: %s", author)
+	}
+	if payload.VideoDetails.IsLiveContent {
+		b.WriteString(" | LiveStream: true")
+	}
+	if len(payload.VideoDetails.Keywords) > 0 {
+		tags := payload.VideoDetails.Keywords
+		if len(tags) > 15 {
+			tags = tags[:15]
+		}
+		fmt.Fprintf(&b, "\nTags: %s", truncateStr(collapseWhitespace(strings.Join(tags, ", ")), 320))
+	}
+	if desc != "" {
+		fmt.Fprintf(&b, "\nDescription: %s", desc)
+	}
+	excerpt := strings.TrimSpace(b.String())
+	if len(excerpt) > maxChars {
+		excerpt = excerpt[:maxChars]
+	}
+	snap.TextExcerpt = excerpt
+	return true
+}
+
+// extractEmbeddedJSONObject finds `<marker> = { ... }` in HTML/JS and returns
+// the balanced JSON object slice cleanly without parsing the entire script.
+func extractEmbeddedJSONObject(body, marker []byte) []byte {
+	idx := bytes.Index(body, marker)
+	if idx < 0 {
+		return nil
+	}
+	rest := body[idx+len(marker):]
+	brace := bytes.IndexByte(rest, '{')
+	if brace < 0 || brace > 64 {
+		return nil
+	}
+	s := rest[brace:]
+	depth := 0
+	inStr := false
+	escaped := false
+	for i, ch := range s {
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[:i+1]
+			}
+		}
+	}
+	return nil
 }
