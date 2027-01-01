@@ -49,24 +49,48 @@ type cachedReplySock struct {
 	lastUsedNs atomic.Int64
 }
 
+type udpDatagram struct {
+	data []byte
+	addr *net.UDPAddr
+	err  error
+}
+
 // transparentUDPConn wraps an explicit IPv4 or IPv6 Linux IP_TRANSPARENT UDP
 // socket so quic-go can transparently intercept QUIC/HTTP/3 packets redirected
 // by eBPF + nftables TPROXY.
 //
-// Crucially, Linux UDP TPROXY receives packets on :18443 while clients expect
-// replies from the ORIGINAL destination IP AND port (typically :443).
-// transparentUDPConn extracts (origIP, origPort) via IP_RECVORIGDSTADDR /
-// IPV6_RECVORIGDSTADDR and replies from a cached IP_TRANSPARENT socket bound
-// directly to origIP:origPort so both source IP and source port (443) match!
-// Uses lock-free sync.Map + atomic.Int64 with bounded idle reaping — zero mutexes.
+// How Linux UDP TPROXY works across packets #1..N:
+//   - Packet #1 arrives on the :18443 wildcard TPROXY socket with IP_RECVORIGDSTADDR.
+//   - When replying, we bind a cached IP_TRANSPARENT reply socket directly to
+//     origIP:origPort (e.g. 216.239.32.21:443) so replies carry exact source port 443.
+//   - Once that origIP:443 socket exists, Linux nf_tproxy_get_sock delivers subsequent
+//     packets #2..N directly to that socket! Therefore every reply socket runs a
+//     lightweight reader goroutine that fans incoming datagrams into recvCh alongside
+//     the main :18443 reader, so quic-go sees 100% of every QUIC connection seamlessly.
+//
+// Uses lock-free sync.Map + atomic.Int64 + channels — zero mutexes.
 type transparentUDPConn struct {
 	udp          *net.UDPConn
 	isV6         bool
 	origDst      sync.Map // clientAddr.String() -> *cachedOrigDst
 	origDstCount atomic.Int64
 	replySocks   sync.Map // origDstKey.addrString() -> *cachedReplySock
+	recvCh       chan udpDatagram
+	readDeadline atomic.Int64 // UnixNano, 0 = no deadline
 	closeCh      chan struct{}
 	closeOnce    sync.Once
+}
+
+func newTransparentUDPConn(uc *net.UDPConn, isV6 bool) *transparentUDPConn {
+	t := &transparentUDPConn{
+		udp:     uc,
+		isV6:    isV6,
+		recvCh:  make(chan udpDatagram, 512),
+		closeCh: make(chan struct{}),
+	}
+	go t.readMainLoop()
+	go t.reapIdleReplySockets()
+	return t
 }
 
 func listenTransparentUDPV4(ctx context.Context, addr string) (*transparentUDPConn, error) {
@@ -99,9 +123,7 @@ func listenTransparentUDPV4(ctx context.Context, addr string) (*transparentUDPCo
 		_ = pc.Close()
 		return nil, errors.New("expected *net.UDPConn")
 	}
-	t := &transparentUDPConn{udp: uc, isV6: false, closeCh: make(chan struct{})}
-	go t.reapIdleReplySockets()
-	return t, nil
+	return newTransparentUDPConn(uc, false), nil
 }
 
 func listenTransparentUDPV6(ctx context.Context, addr string) (*transparentUDPConn, error) {
@@ -138,37 +160,119 @@ func listenTransparentUDPV6(ctx context.Context, addr string) (*transparentUDPCo
 		_ = pc.Close()
 		return nil, errors.New("expected *net.UDPConn")
 	}
-	t := &transparentUDPConn{udp: uc, isV6: true, closeCh: make(chan struct{})}
-	go t.reapIdleReplySockets()
-	return t, nil
+	return newTransparentUDPConn(uc, true), nil
+}
+
+func (t *transparentUDPConn) recordOrigDst(raddr *net.UDPAddr, orig origDstKey) {
+	if raddr == nil {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	clientKey := raddr.String()
+	if raw, exists := t.origDst.Load(clientKey); exists {
+		entry := raw.(*cachedOrigDst)
+		entry.lastSeenNs.Store(nowNs)
+		return
+	}
+	if t.origDstCount.Load() >= maxOrigDstEntries {
+		t.origDst.Clear()
+		t.origDstCount.Store(0)
+	}
+	entry := &cachedOrigDst{key: orig}
+	entry.lastSeenNs.Store(nowNs)
+	if _, existed := t.origDst.Swap(clientKey, entry); !existed {
+		t.origDstCount.Add(1)
+	}
+}
+
+func (t *transparentUDPConn) readMainLoop() {
+	buf := make([]byte, 65536)
+	oob := make([]byte, 512)
+	for {
+		n, oobn, _, raddr, err := t.udp.ReadMsgUDP(buf, oob)
+		if err != nil {
+			select {
+			case <-t.closeCh:
+				return
+			case t.recvCh <- udpDatagram{err: err}:
+				return
+			}
+		}
+		if orig, ok := parseOrigDstAddr(oob[:oobn]); ok {
+			t.recordOrigDst(raddr, orig)
+		}
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+		select {
+		case t.recvCh <- udpDatagram{data: pkt, addr: raddr}:
+		case <-t.closeCh:
+			return
+		default:
+			// Drop under extreme burst pressure rather than deadlocking the socket reader.
+		}
+	}
+}
+
+func (t *transparentUDPConn) readReplySockLoop(entry *cachedReplySock, orig origDstKey) {
+	buf := make([]byte, 65536)
+	for {
+		n, raddr, err := entry.conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		entry.lastUsedNs.Store(time.Now().UnixNano())
+		t.recordOrigDst(raddr, orig)
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+		select {
+		case t.recvCh <- udpDatagram{data: pkt, addr: raddr}:
+		case <-t.closeCh:
+			return
+		default:
+		}
+	}
 }
 
 func (t *transparentUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	oob := make([]byte, 512)
-	n, oobn, _, raddr, err := t.udp.ReadMsgUDP(p, oob)
-	if err != nil {
-		return n, raddr, err
-	}
-	if orig, ok := parseOrigDstAddr(oob[:oobn]); ok && raddr != nil {
-		nowNs := time.Now().UnixNano()
-		clientKey := raddr.String()
-		if raw, exists := t.origDst.Load(clientKey); exists {
-			entry := raw.(*cachedOrigDst)
-			entry.lastSeenNs.Store(nowNs)
-		} else {
-			if t.origDstCount.Load() >= maxOrigDstEntries {
-				t.origDst.Clear()
-				t.origDstCount.Store(0)
+	dl := t.readDeadline.Load()
+	if dl > 0 {
+		wait := time.Until(time.Unix(0, dl))
+		if wait <= 0 {
+			return 0, nil, osTimeoutErr{}
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case pkt := <-t.recvCh:
+			if pkt.err != nil {
+				return 0, nil, pkt.err
 			}
-			entry := &cachedOrigDst{key: orig}
-			entry.lastSeenNs.Store(nowNs)
-			if _, existed := t.origDst.Swap(clientKey, entry); !existed {
-				t.origDstCount.Add(1)
-			}
+			n := copy(p, pkt.data)
+			return n, pkt.addr, nil
+		case <-timer.C:
+			return 0, nil, osTimeoutErr{}
+		case <-t.closeCh:
+			return 0, nil, net.ErrClosed
 		}
 	}
-	return n, raddr, nil
+
+	select {
+	case pkt := <-t.recvCh:
+		if pkt.err != nil {
+			return 0, nil, pkt.err
+		}
+		n := copy(p, pkt.data)
+		return n, pkt.addr, nil
+	case <-t.closeCh:
+		return 0, nil, net.ErrClosed
+	}
 }
+
+type osTimeoutErr struct{}
+
+func (osTimeoutErr) Error() string   { return "i/o timeout" }
+func (osTimeoutErr) Timeout() bool   { return true }
+func (osTimeoutErr) Temporary() bool { return true }
 
 func (t *transparentUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	uaddr, ok := addr.(*net.UDPAddr)
@@ -235,6 +339,9 @@ func (t *transparentUDPConn) getOrCreateReplySock(orig origDstKey) (*net.UDPConn
 		existing.lastUsedNs.Store(nowNs)
 		return existing.conn, nil
 	}
+	// Start reading from this origIP:443 socket immediately so Linux nf_tproxy
+	// packets #2..N delivered to this exact-match socket feed right into quic-go!
+	go t.readReplySockLoop(entry, orig)
 	return uc, nil
 }
 
@@ -278,9 +385,19 @@ func (t *transparentUDPConn) Close() error {
 	})
 	return t.udp.Close()
 }
-func (t *transparentUDPConn) LocalAddr() net.Addr                { return t.udp.LocalAddr() }
-func (t *transparentUDPConn) SetDeadline(dl time.Time) error     { return t.udp.SetDeadline(dl) }
-func (t *transparentUDPConn) SetReadDeadline(dl time.Time) error { return t.udp.SetReadDeadline(dl) }
+func (t *transparentUDPConn) LocalAddr() net.Addr { return t.udp.LocalAddr() }
+func (t *transparentUDPConn) SetDeadline(dl time.Time) error {
+	_ = t.SetReadDeadline(dl)
+	return t.SetWriteDeadline(dl)
+}
+func (t *transparentUDPConn) SetReadDeadline(dl time.Time) error {
+	if dl.IsZero() {
+		t.readDeadline.Store(0)
+	} else {
+		t.readDeadline.Store(dl.UnixNano())
+	}
+	return nil
+}
 func (t *transparentUDPConn) SetWriteDeadline(dl time.Time) error {
 	return t.udp.SetWriteDeadline(dl)
 }

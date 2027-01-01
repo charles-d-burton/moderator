@@ -183,7 +183,7 @@ func (s *Server) handleTransparentHTTPSConn(conn net.Conn) {
 	// If not TLS or configured for TLS bypass, splice raw TCP tunnel to original destination.
 	if err != nil || s.lists.CheckBypass(domain) {
 		if err != nil {
-			s.logger.Debug("non-TLS or unreadable ClientHello on TPROXY 443; splicing raw tunnel", "orig_dst", origDst, "err", err)
+			s.logger.Warn("non-TLS or unreadable ClientHello on TPROXY 443; splicing raw tunnel", "orig_dst", origDst, "err", err)
 		}
 		s.tunnelRaw(replayConn, targetAddr)
 		return

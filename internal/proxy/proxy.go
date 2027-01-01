@@ -438,6 +438,8 @@ func (s *Server) serveMITMConn(clientConn net.Conn, host, targetAddr, clientIP s
 				Category: "tls-bypass-candidate",
 				Reason:   fmt.Sprintf("Client rejected inspection certificate (likely cert pinning); add %s to TLS Bypass if trusted", domain),
 			}, time.Since(start))
+		} else if !errors.Is(err, io.EOF) {
+			s.logger.Warn("client TLS handshake failed during MITM", "host", host, "client_ip", clientIP, "err", err)
 		}
 		_ = tlsConn.Close()
 		return
@@ -786,6 +788,7 @@ func (s *Server) handleAsyncBrowserInspection(
 	select {
 	case out := <-respCh:
 		if out.err != nil {
+			s.logger.Warn("upstream fetch failed during browser inspection", "url", fullURL, "err", out.err)
 			http.Error(w, "Upstream unreachable: "+out.err.Error(), http.StatusBadGateway)
 			return
 		}
