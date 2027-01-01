@@ -98,13 +98,13 @@ table inet moderator {
         # Never intercept traffic destined for the gateway's own local IPv4/IPv6 addresses (e.g. Teacher Portal)
         fib daddr type local accept
         # Deliver TC eBPF-marked IPv4 TCP HTTP (80), TCP HTTPS (443), and UDP QUIC/HTTP3 (443)
-        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 80 tproxy ip to :${HTTP_TPROXY_PORT} accept
-        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 443 tproxy ip to :${HTTPS_TPROXY_PORT} accept
-        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 tproxy ip to :${HTTPS_TPROXY_PORT} accept
+        meta nfproto ipv4 iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 80 counter tproxy ip to :${HTTP_TPROXY_PORT} accept
+        meta nfproto ipv4 iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 443 counter tproxy ip to :${HTTPS_TPROXY_PORT} accept
+        meta nfproto ipv4 iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 counter tproxy ip to :${HTTPS_TPROXY_PORT} accept
         # Deliver TC eBPF-marked IPv6 TCP HTTP (80), TCP HTTPS (443), and UDP QUIC/HTTP3 (443)
-        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 80 tproxy ip6 to :${HTTP_TPROXY_PORT} accept
-        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 443 tproxy ip6 to :${HTTPS_TPROXY_PORT} accept
-        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 tproxy ip6 to :${HTTPS_TPROXY_PORT} accept
+        meta nfproto ipv6 iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 80 counter tproxy ip6 to :${HTTP_TPROXY_PORT} accept
+        meta nfproto ipv6 iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 443 counter tproxy ip6 to :${HTTPS_TPROXY_PORT} accept
+        meta nfproto ipv6 iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 counter tproxy ip6 to :${HTTPS_TPROXY_PORT} accept
     }
 
     chain postrouting {
