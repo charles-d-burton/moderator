@@ -482,3 +482,94 @@ func TestYouTubeSPAPerVideoPlayerInspectionAllowAndBlock(t *testing.T) {
 		t.Fatalf("expected gaming YouTube video blocked inside SPA player, got code=%d verdict=%q body=%s", rec2.Code, rec2.Header().Get("X-Moderator-Verdict"), rec2.Body.String())
 	}
 }
+
+func TestMultiVideoPlayerSPAPerItemInspectionTwitchVimeoAndGeneric(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/gql":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "sciencechannel") {
+				_, _ = io.WriteString(w, `{"data":{"user":{"login":"sciencechannel","stream":{"title":"University Physics Lecture & Biology Research","game":{"displayName":"Science & Technology"}}}}}`)
+			} else {
+				_, _ = io.WriteString(w, `{"data":{"user":{"login":"gamer99","stream":{"title":"Full Video Game Review & Gameplay","game":{"displayName":"Gaming"}}}}}`)
+			}
+		case r.URL.Path == "/video/101010/config":
+			_, _ = io.WriteString(w, `{"video":{"id":101010,"title":"Cell Biology Research Documentary","description":"Peer-reviewed university biology lesson.","owner":{"name":"ScienceLab"}}}`)
+		case r.URL.Path == "/video/202020/config":
+			_, _ = io.WriteString(w, `{"video":{"id":202020,"title":"Play Free Arcade Games Gameplay","description":"Browser shooter game walkthrough and cheat codes.","owner":{"name":"ArcadeZone"}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	schoolCA, _ := ca.LoadOrCreate(config.CAConfig{})
+	lists := blocklist.NewManager(config.BlocklistConfig{}, st, nil)
+	aiCfg := config.AIConfig{Provider: "heuristic", MaxContentChars: 2400}
+	ins, _ := ai.NewConfigurableInspector(aiCfg)
+	eng := policy.NewEngine(config.Default().Policy, aiCfg, st, lists, ins, nil)
+	proxyCfg := config.Default().Proxy
+	proxyCfg.ExplicitAddr = ""
+	proxySrv := NewServer(proxyCfg, aiCfg, schoolCA, lists, eng, nil)
+
+	originURL, _ := url.Parse(origin.URL)
+	proxySrv.SetUpstreamTransport(&http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", originURL.Host)
+		},
+	})
+
+	// 1. Twitch GQL: science channel ALLOWED, gaming channel BLOCKED with 403 GraphQL JSON on the EXACT same /gql endpoint!
+	twAllow, _ := http.NewRequest(http.MethodPost, "http://gql.twitch.tv/gql", strings.NewReader(`{"operationName":"StreamMetadata","variables":{"channelLogin":"sciencechannel"}}`))
+	twAllow.Header.Set("Content-Type", "application/json")
+	twAllow.Host = "gql.twitch.tv"
+	twAllow.RemoteAddr = "10.100.0.15:1111"
+	recTW1 := httptest.NewRecorder()
+	proxySrv.handleInspectedHTTP(recTW1, twAllow, "http", "gql.twitch.tv")
+	if recTW1.Code != http.StatusOK || recTW1.Header().Get("X-Moderator-Verdict") != "allow" {
+		t.Fatalf("expected Twitch science channel allowed, got code=%d verdict=%q body=%s", recTW1.Code, recTW1.Header().Get("X-Moderator-Verdict"), recTW1.Body.String())
+	}
+
+	twBlock, _ := http.NewRequest(http.MethodPost, "http://gql.twitch.tv/gql", strings.NewReader(`{"operationName":"StreamMetadata","variables":{"channelLogin":"gamer99"}}`))
+	twBlock.Header.Set("Content-Type", "application/json")
+	twBlock.Host = "gql.twitch.tv"
+	twBlock.RemoteAddr = "10.100.0.15:1111"
+	recTW2 := httptest.NewRecorder()
+	proxySrv.handleInspectedHTTP(recTW2, twBlock, "http", "gql.twitch.tv")
+	if recTW2.Code != http.StatusForbidden || recTW2.Header().Get("X-Moderator-Verdict") != "block" || !strings.Contains(recTW2.Body.String(), `"errors"`) {
+		t.Fatalf("expected Twitch gaming channel blocked with 403 GraphQL JSON, got code=%d verdict=%q body=%s", recTW2.Code, recTW2.Header().Get("X-Moderator-Verdict"), recTW2.Body.String())
+	}
+
+	// Follow-up Twitch PlaybackAccessToken for the blocked channel MUST hit cache and block immediately!
+	twToken, _ := http.NewRequest(http.MethodPost, "http://gql.twitch.tv/gql", strings.NewReader(`{"operationName":"PlaybackAccessToken","variables":{"login":"gamer99"}}`))
+	twToken.Header.Set("Content-Type", "application/json")
+	twToken.Host = "gql.twitch.tv"
+	twToken.RemoteAddr = "10.100.0.15:1111"
+	recTW3 := httptest.NewRecorder()
+	proxySrv.handleInspectedHTTP(recTW3, twToken, "http", "gql.twitch.tv")
+	if recTW3.Code != http.StatusForbidden || recTW3.Header().Get("X-Moderator-Source") != "cache" {
+		t.Fatalf("expected Twitch PlaybackAccessToken blocked from per-channel cache, got code=%d source=%q", recTW3.Code, recTW3.Header().Get("X-Moderator-Source"))
+	}
+
+	// 2. Vimeo player /config JSON: educational video allowed, gaming video blocked with 403 JSON!
+	v1, _ := http.NewRequest(http.MethodGet, "http://player.vimeo.com/video/101010/config", nil)
+	v1.Host = "player.vimeo.com"
+	v1.RemoteAddr = "10.100.0.15:1111"
+	recV1 := httptest.NewRecorder()
+	proxySrv.handleInspectedHTTP(recV1, v1, "http", "player.vimeo.com")
+	if recV1.Code != http.StatusOK || recV1.Header().Get("X-Moderator-Verdict") != "allow" {
+		t.Fatalf("expected Vimeo educational video allowed, got code=%d verdict=%q", recV1.Code, recV1.Header().Get("X-Moderator-Verdict"))
+	}
+
+	v2, _ := http.NewRequest(http.MethodGet, "http://player.vimeo.com/video/202020/config", nil)
+	v2.Host = "player.vimeo.com"
+	v2.RemoteAddr = "10.100.0.15:1111"
+	recV2 := httptest.NewRecorder()
+	proxySrv.handleInspectedHTTP(recV2, v2, "http", "player.vimeo.com")
+	if recV2.Code != http.StatusForbidden || recV2.Header().Get("X-Moderator-Verdict") != "block" {
+		t.Fatalf("expected Vimeo gaming video blocked with 403 JSON, got code=%d verdict=%q body=%s", recV2.Code, recV2.Header().Get("X-Moderator-Verdict"), recV2.Body.String())
+	}
+}

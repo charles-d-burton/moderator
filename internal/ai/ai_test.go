@@ -273,3 +273,43 @@ func TestYouTubeMetadataExtractionJSONAndHTML(t *testing.T) {
 		t.Fatalf("failed to extract ytInitialPlayerResponse from HTML: %+v", snap2)
 	}
 }
+
+func TestGenericMultiPlayerVideoMetadataExtraction(t *testing.T) {
+	// 1. Twitch GraphQL JSON response (stream title + game displayName + channel login).
+	twitchGQL := `[{"data":{"user":{"login":"prostreamer","stream":{"title":"Ranked Valorant Gameplay Stream","game":{"displayName":"Valorant"}}}}}]`
+	s1 := ExtractPage("https://www.twitch.tv/prostreamer", "gql.twitch.tv", "application/json", 200, []byte(twitchGQL), 2400)
+	if !s1.HasVideoMeta || !strings.Contains(s1.TextExcerpt, "Valorant") || !strings.Contains(s1.TextExcerpt, "Ranked Valorant Gameplay Stream") {
+		t.Fatalf("failed to extract Twitch GQL metadata: %+v", s1)
+	}
+
+	// 2. Vimeo player /config JSON (skips progressive/hls streaming noise, extracts video title & owner).
+	vimeoCfg := `{"request":{"files":{"hls":{"cdns":{"akfire":{"url":"https://big.noise"}}}}},"video":{"id":123456,"title":"AP Physics: Wave Optics Lab","owner":{"name":"MIT Physics"}}}`
+	s2 := ExtractPage("https://vimeo.com/123456", "player.vimeo.com", "application/json", 200, []byte(vimeoCfg), 2400)
+	if !s2.HasVideoMeta || s2.Title != "AP Physics: Wave Optics Lab" || !strings.Contains(s2.TextExcerpt, "MIT Physics") {
+		t.Fatalf("failed to extract Vimeo /config metadata: %+v", s2)
+	}
+	if strings.Contains(s2.TextExcerpt, "akfire") {
+		t.Errorf("streaming noise leaked into Vimeo excerpt: %q", s2.TextExcerpt)
+	}
+
+	// 3. Dailymotion /player/metadata/video JSON.
+	dmJSON := `{"title":"World War II Documentary Part 1","channel":"news","owner":{"screenname":"HistoryArchive"},"tags":["history","documentary"]}`
+	s3 := ExtractPage("https://www.dailymotion.com/video/x8abcde", "www.dailymotion.com", "application/json", 200, []byte(dmJSON), 2400)
+	if s3.Title != "World War II Documentary Part 1" || !strings.Contains(s3.TextExcerpt, "HistoryArchive") || !strings.Contains(s3.TextExcerpt, "documentary") {
+		t.Fatalf("failed to extract Dailymotion metadata: %+v", s3)
+	}
+
+	// 4. Generic JSON-LD VideoObject inside HTML (Rumble, TED, PBS, PeerTube, blogs, etc.).
+	jsonLDHTML := `<!doctype html><html><head><title>Video</title><script type="application/ld+json">{"@context":"https://schema.org","@type":"VideoObject","name":"How DNA Replication Works","description":"Animated molecular biology tutorial.","genre":"Education","author":{"name":"BioLab"}}</script></head><body><div id="app"></div></body></html>`
+	s4 := ExtractPage("https://videos.example.org/watch/dna", "videos.example.org", "text/html", 200, []byte(jsonLDHTML), 2400)
+	if !s4.HasVideoMeta || !strings.Contains(s4.TextExcerpt, "How DNA Replication Works") || !strings.Contains(s4.TextExcerpt, "molecular biology") {
+		t.Fatalf("failed to extract JSON-LD VideoObject from HTML: %+v", s4)
+	}
+
+	// 5. Modern SPA hydration script (__UNIVERSAL_DATA_FOR_REHYDRATION__ / __NEXT_DATA__).
+	nextHTML := `<!doctype html><html><head><title>Kick</title></head><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"livestream":{"session_title":"Late Night Casino Slots","is_mature":true,"categories":[{"name":"Slots & Casino"}]}}}}</script></body></html>`
+	s5 := ExtractPage("https://kick.com/gambler", "kick.com", "text/html", 200, []byte(nextHTML), 2400)
+	if !s5.HasVideoMeta || !strings.Contains(s5.TextExcerpt, "Late Night Casino Slots") || !strings.Contains(s5.TextExcerpt, "Mature/AdultFlag: true") {
+		t.Fatalf("failed to extract __NEXT_DATA__ video metadata: %+v", s5)
+	}
+}

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -475,18 +477,18 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	}
 	domain := blocklist.NormalizeDomain(hostOnly)
 	fullURL := fmt.Sprintf("%s://%s%s", scheme, hostHeader, r.URL.RequestURI())
+	isMixed := s.engine.IsMixedContentDomain(domain)
 
-	// YouTube SPA & Shorts per-video inspection:
-	// YouTube plays videos inside its SPA via POST /youtubei/v1/player (and
-	// /youtubei/v1/reel/reel_item_watch) with videoId inside the JSON body rather
-	// than the URL. Extract videoId so every individual video gets its own
-	// canonical cache key (`https://www.youtube.com/watch?v=<videoId>`) shared
-	// across direct /watch loads, /shorts loads, and in-page SPA clicks!
+	// Per-video & SPA media keying across ALL video/streaming/mixed platforms:
+	// Normalizes YouTube (/watch, /shorts, /embed, POST /youtubei/v1/player),
+	// Twitch (POST gql.twitch.tv/gql PlaybackAccessToken & metadata), Vimeo
+	// (player.vimeo.com/video/<id>/config), Dailymotion (/player/metadata/video/<id>),
+	// and generic mixed-content JSON/GraphQL POSTs so every individual video/channel
+	// gets its own canonical cache key and player-appropriate block response.
+	mediaTarget := resolveSPAMediaTarget(domain, r, isMixed)
 	policyURL := fullURL
-	isYTPlayer := false
-	if ytID, isPlayer := extractYouTubeVideoTarget(domain, r); ytID != "" {
-		policyURL = "https://www.youtube.com/watch?v=" + ytID
-		isYTPlayer = isPlayer
+	if mediaTarget.policyURL != "" {
+		policyURL = mediaTarget.policyURL
 	}
 
 	// Stages 1-3: Blacklist -> Whitelist -> Cached Verdict / Teacher Override.
@@ -494,11 +496,7 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	switch pre.Action {
 	case policy.ActionBlock:
 		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, policyURL, pre, time.Since(start))
-		if isYTPlayer {
-			s.writeYouTubePlayerBlockResponse(w, pre)
-		} else {
-			s.writeBlockResponse(w, policyURL, domain, pre)
-		}
+		s.writeAdaptiveBlockResponse(w, r, policyURL, domain, pre, mediaTarget.blockFormat)
 		return
 
 	case policy.ActionAllow:
@@ -581,8 +579,9 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	if maxInspect <= 0 {
 		maxInspect = 512 * 1024
 	}
-	// YouTube player JSON and /watch HTML pages often exceed 512KB before ytInitialPlayerResponse.
-	if isYouTubeHost(domain) && maxInspect < 1536*1024 {
+	// Video platforms & mixed SPAs (YouTube, TikTok, Twitch, Vimeo, Kick) embed
+	// player JSON / hydration blobs that frequently exceed 512KB.
+	if isMixed && maxInspect < 1536*1024 {
 		maxInspect = 1536 * 1024
 	}
 	bufBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInspect))
@@ -620,11 +619,11 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, policyURL, res, time.Since(start))
 
 	if res.Action != policy.ActionAllow {
-		if isYTPlayer {
-			s.writeYouTubePlayerBlockResponse(w, res)
-		} else {
-			s.writeBlockResponse(w, policyURL, domain, res)
+		fmtKind := mediaTarget.blockFormat
+		if fmtKind == blockFormatHTML && strings.Contains(strings.ToLower(ct), "json") {
+			fmtKind = blockFormatJSON
 		}
+		s.writeAdaptiveBlockResponse(w, r, policyURL, domain, res, fmtKind)
 		return
 	}
 
@@ -800,7 +799,7 @@ func (s *Server) handleAsyncBrowserInspection(
 			if maxInspect <= 0 {
 				maxInspect = 512 * 1024
 			}
-			if isYouTubeHost(domain) && maxInspect < 1536*1024 {
+			if s.engine.IsMixedContentDomain(domain) && maxInspect < 1536*1024 {
 				maxInspect = 1536 * 1024
 			}
 			bufBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInspect+1))
@@ -925,6 +924,54 @@ func (s *Server) writeBlockResponse(w http.ResponseWriter, rawURL, domain string
 	_, _ = w.Write(body)
 }
 
+type blockFormatKind uint8
+
+const (
+	blockFormatHTML blockFormatKind = iota
+	blockFormatJSON
+	blockFormatYouTubePlayer
+)
+
+type spaMediaTarget struct {
+	policyURL   string
+	blockFormat blockFormatKind
+}
+
+func (s *Server) writeAdaptiveBlockResponse(w http.ResponseWriter, r *http.Request, rawURL, domain string, res policy.Result, kind blockFormatKind) {
+	switch kind {
+	case blockFormatYouTubePlayer:
+		s.writeYouTubePlayerBlockResponse(w, res)
+		return
+	case blockFormatJSON:
+		s.writeJSONBlockResponse(w, res)
+		return
+	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html") {
+		s.writeJSONBlockResponse(w, res)
+		return
+	}
+	s.writeBlockResponse(w, rawURL, domain, res)
+}
+
+func (s *Server) writeJSONBlockResponse(w http.ResponseWriter, res policy.Result) {
+	msg := fmt.Sprintf("Blocked by Moderator (%s): %s", res.Category, res.Reason)
+	payload := map[string]any{
+		"error":    "blocked_by_moderator",
+		"category": res.Category,
+		"reason":   res.Reason,
+		"errors":   []map[string]string{{"message": msg}},
+	}
+	raw, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Moderator-Verdict", "block")
+	w.Header().Set("X-Moderator-Source", res.Source)
+	w.Header().Set("X-Moderator-Category", res.Category)
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write(raw)
+}
+
 // writeYouTubePlayerBlockResponse returns a native YouTube InnerTube UNPLAYABLE
 // JSON payload so YouTube's SPA player immediately blocks playback and shows
 // Moderator's exact reason inside the video frame.
@@ -957,25 +1004,120 @@ func isYouTubeHost(domain string) bool {
 	return d == "youtube.com" || strings.HasSuffix(d, ".youtube.com") || d == "youtu.be"
 }
 
+func isDomainOrSub(domain, root string) bool {
+	d := strings.ToLower(domain)
+	return d == root || strings.HasSuffix(d, "."+root)
+}
+
+// resolveSPAMediaTarget normalizes individual video/stream/channel requests across
+// YouTube, Twitch, Vimeo, Dailymotion, and generic mixed-content JSON/GraphQL SPAs
+// so every video/channel gets a unique, canonical cache key and appropriate block format.
+func resolveSPAMediaTarget(domain string, r *http.Request, isMixed bool) spaMediaTarget {
+	p := r.URL.Path
+
+	// 1. YouTube (/watch, /shorts, /embed, POST /youtubei/v1/player, Shorts /reel_item_watch)
+	if isYouTubeHost(domain) {
+		if ytID, isPlayer := extractYouTubeVideoTarget(domain, r); ytID != "" {
+			kind := blockFormatHTML
+			if isPlayer {
+				kind = blockFormatYouTubePlayer
+			}
+			return spaMediaTarget{
+				policyURL:   "https://www.youtube.com/watch?v=" + ytID,
+				blockFormat: kind,
+			}
+		}
+	}
+
+	// 2. Vimeo (vimeo.com/<id>, player.vimeo.com/video/<id>, player.vimeo.com/video/<id>/config)
+	if isDomainOrSub(domain, "vimeo.com") {
+		if vid, isJSON := extractVimeoVideoTarget(p); vid != "" {
+			kind := blockFormatHTML
+			if isJSON {
+				kind = blockFormatJSON
+			}
+			return spaMediaTarget{
+				policyURL:   "https://vimeo.com/" + vid,
+				blockFormat: kind,
+			}
+		}
+	}
+
+	// 3. Dailymotion (/video/<id>, /embed/video/<id>, /player/metadata/video/<id>)
+	if isDomainOrSub(domain, "dailymotion.com") {
+		if vid, isJSON := extractDailymotionVideoTarget(p); vid != "" {
+			kind := blockFormatHTML
+			if isJSON {
+				kind = blockFormatJSON
+			}
+			return spaMediaTarget{
+				policyURL:   "https://www.dailymotion.com/video/" + vid,
+				blockFormat: kind,
+			}
+		}
+	}
+
+	// 4. Twitch GraphQL SPA API (POST gql.twitch.tv/gql) -> map channel/VOD/clip
+	//    across BOTH metadata queries AND PlaybackAccessToken to one canonical URL!
+	if isDomainOrSub(domain, "twitch.tv") && r.Method == http.MethodPost && strings.Contains(strings.ToLower(p), "/gql") {
+		if reqBody := readAndRestoreRequestBody(r, 64*1024); len(reqBody) > 0 {
+			if canonical := extractTwitchGQLTarget(reqBody); canonical != "" {
+				return spaMediaTarget{
+					policyURL:   canonical,
+					blockFormat: blockFormatJSON,
+				}
+			}
+		}
+	}
+
+	// 5. Generic mixed-content SPA JSON/GraphQL POST keying (Kick, TikTok, Rumble,
+	//    Odysee, Bilibili, PeerTube, Reddit, X, etc.): never let two distinct videos
+	//    or posts on the same POST endpoint collide on one cache key!
+	if isMixed && r.Method == http.MethodPost && isJSONRequest(r) {
+		if reqBody := readAndRestoreRequestBody(r, 64*1024); len(reqBody) > 0 {
+			if keySuffix := extractGenericSPAItemKey(reqBody); keySuffix != "" {
+				return spaMediaTarget{
+					policyURL:   fmt.Sprintf("https://%s%s?moderator_item=%s", domain, p, keySuffix),
+					blockFormat: blockFormatJSON,
+				}
+			}
+		}
+	}
+
+	return spaMediaTarget{}
+}
+
+func readAndRestoreRequestBody(r *http.Request, limit int64) []byte {
+	if r.Body == nil {
+		return nil
+	}
+	reqBody, err := io.ReadAll(io.LimitReader(r.Body, limit))
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(reqBody))
+	r.ContentLength = int64(len(reqBody))
+	if err != nil {
+		return nil
+	}
+	return reqBody
+}
+
+func isJSONRequest(r *http.Request) bool {
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	return strings.Contains(ct, "json") || strings.Contains(ct, "graphql")
+}
+
 // extractYouTubeVideoTarget extracts a canonical YouTube videoId from:
 //   - POST /youtubei/v1/player (SPA video playback)
 //   - POST /youtubei/v1/reel/reel_item_watch (SPA Shorts playback)
-//   - GET /watch?v=<id> or GET /shorts/<id>
-// Returns (videoID, isInnerTubePlayerAPI).
+//   - GET /watch?v=<id>, GET /shorts/<id>, GET /embed/<id>, or youtu.be/<id>
 func extractYouTubeVideoTarget(domain string, r *http.Request) (string, bool) {
 	if !isYouTubeHost(domain) {
 		return "", false
 	}
 	p := r.URL.Path
 	if r.Method == http.MethodPost && (strings.HasPrefix(p, "/youtubei/v1/player") || strings.HasPrefix(p, "/youtubei/v1/reel/reel_item_watch")) {
-		if r.Body == nil {
-			return "", false
-		}
-		reqBody, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
-		_ = r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(reqBody))
-		r.ContentLength = int64(len(reqBody))
-		if err != nil || len(reqBody) == 0 {
+		reqBody := readAndRestoreRequestBody(r, 64*1024)
+		if len(reqBody) == 0 {
 			return "", false
 		}
 		var body struct {
@@ -989,31 +1131,159 @@ func extractYouTubeVideoTarget(domain string, r *http.Request) (string, bool) {
 			if vid == "" {
 				vid = strings.TrimSpace(body.PlayerRequest.VideoID)
 			}
-			if isValidYouTubeID(vid) {
+			if isValidMediaID(vid) {
 				return vid, true
 			}
 		}
 		return "", false
 	}
 	if p == "/watch" {
-		if vid := strings.TrimSpace(r.URL.Query().Get("v")); isValidYouTubeID(vid) {
+		if vid := strings.TrimSpace(r.URL.Query().Get("v")); isValidMediaID(vid) {
 			return vid, false
 		}
 	}
-	if strings.HasPrefix(p, "/shorts/") {
-		seg := strings.TrimPrefix(p, "/shorts/")
-		if slash := strings.IndexByte(seg, '/'); slash >= 0 {
-			seg = seg[:slash]
+	for _, prefix := range []string{"/shorts/", "/embed/", "/live/"} {
+		if strings.HasPrefix(p, prefix) {
+			seg := firstPathSeg(strings.TrimPrefix(p, prefix))
+			if isValidMediaID(seg) {
+				return seg, false
+			}
 		}
-		if isValidYouTubeID(seg) {
+	}
+	if strings.EqualFold(domain, "youtu.be") {
+		seg := firstPathSeg(strings.TrimPrefix(p, "/"))
+		if isValidMediaID(seg) {
 			return seg, false
 		}
 	}
 	return "", false
 }
 
-func isValidYouTubeID(s string) bool {
-	if len(s) < 6 || len(s) > 24 {
+func extractVimeoVideoTarget(p string) (string, bool) {
+	if strings.HasPrefix(p, "/video/") {
+		rest := strings.TrimPrefix(p, "/video/")
+		seg := firstPathSeg(rest)
+		if isNumericID(seg) {
+			isJSON := strings.HasSuffix(p, "/config")
+			return seg, isJSON
+		}
+	}
+	seg := firstPathSeg(strings.TrimPrefix(p, "/"))
+	if isNumericID(seg) {
+		return seg, false
+	}
+	return "", false
+}
+
+func extractDailymotionVideoTarget(p string) (string, bool) {
+	if strings.HasPrefix(p, "/player/metadata/video/") {
+		seg := firstPathSeg(strings.TrimPrefix(p, "/player/metadata/video/"))
+		if isValidMediaID(seg) {
+			return seg, true
+		}
+	}
+	for _, prefix := range []string{"/embed/video/", "/video/"} {
+		if strings.HasPrefix(p, prefix) {
+			seg := firstPathSeg(strings.TrimPrefix(p, prefix))
+			if isValidMediaID(seg) {
+				return seg, false
+			}
+		}
+	}
+	return "", false
+}
+
+func extractTwitchGQLTarget(reqBody []byte) string {
+	type gqlOp struct {
+		OperationName string         `json:"operationName"`
+		Variables     map[string]any `json:"variables"`
+	}
+	var ops []gqlOp
+	trimmed := bytes.TrimSpace(reqBody)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &ops); err != nil {
+			return ""
+		}
+	} else {
+		var single gqlOp
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return ""
+		}
+		ops = []gqlOp{single}
+	}
+	for _, op := range ops {
+		vars := op.Variables
+		if len(vars) == 0 {
+			continue
+		}
+		for _, k := range []string{"vodID", "videoID", "videoId"} {
+			if s, ok := vars[k].(string); ok && isValidMediaID(strings.TrimSpace(s)) {
+				return "https://www.twitch.tv/videos/" + strings.TrimSpace(s)
+			}
+		}
+		for _, k := range []string{"slug", "clipSlug"} {
+			if s, ok := vars[k].(string); ok && isValidMediaID(strings.TrimSpace(s)) {
+				return "https://clips.twitch.tv/" + strings.TrimSpace(s)
+			}
+		}
+		for _, k := range []string{"login", "channelLogin", "channelName"} {
+			if s, ok := vars[k].(string); ok && isValidMediaID(strings.TrimSpace(s)) {
+				return "https://www.twitch.tv/" + strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+	}
+	return ""
+}
+
+func extractGenericSPAItemKey(reqBody []byte) string {
+	var parsed any
+	if err := json.Unmarshal(bytes.TrimSpace(reqBody), &parsed); err != nil {
+		return ""
+	}
+	// Try to find a clear content identifier first (videoId, itemId, slug, etc.).
+	if obj, ok := parsed.(map[string]any); ok {
+		for _, k := range []string{"videoId", "video_id", "mediaId", "itemId", "clipId", "postId", "slug", "channel", "id"} {
+			if s, ok := obj[k].(string); ok && isValidMediaID(strings.TrimSpace(s)) {
+				return k + "_" + strings.TrimSpace(s)
+			}
+		}
+		if vars, ok := obj["variables"].(map[string]any); ok {
+			for _, k := range []string{"videoId", "videoID", "vodID", "mediaId", "itemId", "clipId", "slug", "login", "channelLogin", "id"} {
+				if s, ok := vars[k].(string); ok && isValidMediaID(strings.TrimSpace(s)) {
+					return k + "_" + strings.TrimSpace(s)
+				}
+			}
+		}
+	}
+	// Fallback: short SHA-256 of the normalized JSON request body so distinct POSTs don't collide.
+	sum := sha256.Sum256(bytes.TrimSpace(reqBody))
+	return hex.EncodeToString(sum[:8])
+}
+
+func firstPathSeg(s string) string {
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		return s[:idx]
+	}
+	return s
+}
+
+func isNumericID(s string) bool {
+	if len(s) < 4 || len(s) > 20 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidMediaID(s string) bool {
+	if len(s) < 2 || len(s) > 64 {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
