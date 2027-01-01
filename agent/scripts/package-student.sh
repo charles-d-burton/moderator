@@ -143,8 +143,15 @@ EOF
   cat > "${pkg_dir}/DEBIAN/postinst" <<'EOF'
 #!/usr/bin/env bash
 set -e
+# Avoid calling update-ca-certificates synchronously inside dpkg postinst:
+# on Ubuntu 24.04 / Pop!_OS, ca-certificates-java enters a dpkg trigger cycle
+# when update-ca-certificates runs while dpkg is active. Instead, schedule it
+# via a transient systemd timer after dpkg exits (moderator-agentd also installs
+# the CA automatically upon enrollment).
 if [[ -f /usr/local/share/ca-certificates/moderator-ca.crt ]] && command -v update-ca-certificates >/dev/null 2>&1; then
-  update-ca-certificates >/dev/null 2>&1 || true
+  if command -v systemd-run >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemd-run --no-block --on-active=3s --quiet /usr/sbin/update-ca-certificates >/dev/null 2>&1 || true
+  fi
 fi
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   systemctl daemon-reload || true
