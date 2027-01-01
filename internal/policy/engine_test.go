@@ -193,3 +193,105 @@ func TestPersistentMemoryWarmupDomainAutoPromotionAndMixedGuardrail(t *testing.T
 		t.Fatalf("expected mixed platform youtube.com NOT to auto-promote new videos, got %+v", v4)
 	}
 }
+
+func TestLLMUsageOptimizationsPreFilterDedupAndBudget(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	var llmCalls atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]string{
+				"content": `{"allow":true,"category":"academic","confidence":0.94,"reason":"Research article","scope":"page","suggested_ttl_seconds":3600}`,
+			},
+			"prompt_eval_count": 300,
+			"eval_count":        50,
+		})
+	}))
+	defer mockLLM.Close()
+
+	lists := blocklist.NewManager(config.BlocklistConfig{}, st, nil)
+	preTrue := true
+	aiCfg := config.AIConfig{
+		Provider:          "ollama",
+		Model:             "llama3.2",
+		Endpoint:          mockLLM.URL,
+		LocalPreFilter:    &preTrue,
+		MaxCallsPerMinute: 10,
+		DailyTokenBudget:  350, // Allows exactly 1 LLM call (300+50 tokens), then falls back!
+	}
+	ins, err := ai.NewConfigurableInspector(aiCfg)
+	if err != nil {
+		t.Fatalf("inspector: %v", err)
+	}
+	pCfg := config.Default().Policy
+	pCfg.DomainPromoteThreshold = 0 // disable domain promotion so we isolate dedup & budget
+	eng := NewEngine(pCfg, aiCfg, st, lists, ins, nil)
+
+	// 1. Local pre-filter resolves clean .edu domain with 0 LLM calls!
+	eduRes := eng.EvaluateWithAI(ctx, ai.PageSnapshot{
+		URL:         "https://ocw.mit.edu/courses/18-06/",
+		Domain:      "ocw.mit.edu",
+		Title:       "Linear Algebra",
+		TextExcerpt: "MIT OpenCourseWare mathematics lecture notes.",
+	})
+	if eduRes.Action != ActionAllow || eduRes.Source != "pre_filter" || llmCalls.Load() != 0 {
+		t.Fatalf("expected pre_filter allow with 0 LLM calls, got res=%+v calls=%d", eduRes, llmCalls.Load())
+	}
+
+	// 2. First ambiguous page calls LLM once and records 350 tokens.
+	articleText := "Detailed explanation of Maxwell equations and electromagnetic wave propagation in vacuum and dielectric media for high school physics students."
+	r1 := eng.EvaluateWithAI(ctx, ai.PageSnapshot{
+		URL:          "https://physicsnotes.example/waves?session=1",
+		CanonicalURL: "https://physicsnotes.example/waves",
+		Domain:       "physicsnotes.example",
+		Title:        "Electromagnetic Waves",
+		TextExcerpt:  articleText,
+	})
+	if r1.Action != ActionAllow || r1.Source != "ai" || llmCalls.Load() != 1 {
+		t.Fatalf("expected 1 LLM call, got res=%+v calls=%d", r1, llmCalls.Load())
+	}
+	if eng.Counters.PromptTokens.Load() != 300 || eng.Counters.CompletionTokens.Load() != 50 {
+		t.Fatalf("expected token counters 300/50, got %d/%d", eng.Counters.PromptTokens.Load(), eng.Counters.CompletionTokens.Load())
+	}
+
+	// 3. Canonical URL hit on a different URL variant costs 0 LLM calls!
+	r2 := eng.EvaluateWithAI(ctx, ai.PageSnapshot{
+		URL:          "https://physicsnotes.example/amp/waves?share=abc",
+		CanonicalURL: "https://physicsnotes.example/waves",
+		Domain:       "physicsnotes.example",
+		Title:        "Different Title",
+		TextExcerpt:  "Short preview",
+	})
+	if r2.Action != ActionAllow || r2.Source != "cache" || llmCalls.Load() != 1 {
+		t.Fatalf("expected canonical URL cache hit with 0 extra LLM calls, got res=%+v calls=%d", r2, llmCalls.Load())
+	}
+
+	// 4. Content-hash deduplication on a totally different path with same body costs 0 LLM calls!
+	r3 := eng.EvaluateWithAI(ctx, ai.PageSnapshot{
+		URL:         "https://physicsnotes.example/mirror/waves-v2",
+		Domain:      "physicsnotes.example",
+		Title:       "Electromagnetic Waves",
+		TextExcerpt: articleText,
+	})
+	if r3.Action != ActionAllow || r3.Source != "cache" || llmCalls.Load() != 1 || eng.Counters.ContentHashSaved.Load() != 1 {
+		t.Fatalf("expected content-hash dedup hit, got res=%+v calls=%d hashSaved=%d", r3, llmCalls.Load(), eng.Counters.ContentHashSaved.Load())
+	}
+
+	// 5. Daily token budget (350) is now exhausted -> new distinct page degrades gracefully to local heuristic (0 extra LLM calls)!
+	r4 := eng.EvaluateWithAI(ctx, ai.PageSnapshot{
+		URL:         "https://other.example/biology",
+		Domain:      "other.example",
+		Title:       "Cell Biology Journal",
+		TextExcerpt: "This peer-reviewed university journal abstract covers biology and chemistry research.",
+	})
+	if r4.Source != "ai_budget_fallback" || r4.Action != ActionAllow || llmCalls.Load() != 1 || eng.Counters.BudgetFallback.Load() != 1 {
+		t.Fatalf("expected budget fallback allow with 0 extra LLM calls, got res=%+v calls=%d fallback=%d", r4, llmCalls.Load(), eng.Counters.BudgetFallback.Load())
+	}
+}

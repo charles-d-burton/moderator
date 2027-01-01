@@ -7,10 +7,10 @@ import (
 	"golang.org/x/net/html"
 )
 
-// ExtractPage builds a clean PageSnapshot from raw HTTP response bytes.
+// ExtractPage builds a clean, token-efficient PageSnapshot from raw HTTP response bytes.
 func ExtractPage(rawURL, domain, contentType string, statusCode int, body []byte, maxChars int) PageSnapshot {
 	if maxChars <= 0 {
-		maxChars = 6000
+		maxChars = 2400
 	}
 	snap := PageSnapshot{
 		URL:         rawURL,
@@ -63,61 +63,124 @@ func extractHTML(snap *PageSnapshot, body []byte, maxChars int) {
 		return
 	}
 
-	var textBuf strings.Builder
-	var walk func(*html.Node, bool)
-	walk = func(n *html.Node, skipText bool) {
+	var mainBuf strings.Builder
+	var fullBuf strings.Builder
+	var walk func(*html.Node, bool, bool)
+	walk = func(n *html.Node, skipText bool, inMain bool) {
 		if n == nil {
 			return
 		}
 		if n.Type == html.ElementNode {
 			tag := strings.ToLower(n.Data)
 			switch tag {
-			case "script", "style", "noscript", "svg", "iframe", "template":
+			case "script", "style", "noscript", "svg", "iframe", "template", "canvas":
 				return
 			case "title":
 				if snap.Title == "" {
-					snap.Title = collapseWhitespace(nodeText(n))
+					snap.Title = truncateStr(collapseWhitespace(nodeText(n)), 200)
 				}
 				return
 			case "meta":
 				handleMeta(snap, n)
 				return
+			case "link":
+				handleLink(snap, n)
+				return
 			case "h1", "h2", "h3":
-				if len(snap.Headings) < 12 {
+				if len(snap.Headings) < 8 {
 					if h := collapseWhitespace(nodeText(n)); h != "" {
-						snap.Headings = append(snap.Headings, truncateStr(h, 140))
+						snap.Headings = append(snap.Headings, truncateStr(h, 120))
 					}
 				}
 			case "pre", "code":
 				snap.HasCodeBlocks = true
 			case "video":
 				snap.HasVideoMeta = true
-			case "nav", "footer":
-				// Skip navigation/footer boilerplate text to preserve signal.
+			case "main", "article":
+				inMain = true
+			case "nav", "footer", "aside", "form":
+				// Skip navigation, footer, sidebar, and form/cookie-banner boilerplate to save tokens.
+				skipText = true
+			case "header":
+				if !inMain {
+					skipText = true
+				}
+			}
+			if !skipText && isBoilerplateRole(n) {
 				skipText = true
 			}
-		} else if n.Type == html.TextNode && !skipText && textBuf.Len() < maxChars {
+		} else if n.Type == html.TextNode && !skipText {
 			txt := collapseWhitespace(n.Data)
 			if txt != "" {
-				if textBuf.Len() > 0 {
-					textBuf.WriteByte(' ')
+				if inMain && mainBuf.Len() < maxChars {
+					appendBounded(&mainBuf, txt, maxChars)
 				}
-				remaining := maxChars - textBuf.Len()
-				if len(txt) > remaining {
-					textBuf.WriteString(txt[:remaining])
-				} else {
-					textBuf.WriteString(txt)
+				if fullBuf.Len() < maxChars {
+					appendBounded(&fullBuf, txt, maxChars)
 				}
 			}
 		}
 
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c, skipText)
+			walk(c, skipText, inMain)
 		}
 	}
 
-	walk(doc, false)
-	snap.TextExcerpt = strings.TrimSpace(textBuf.String())
+	walk(doc, false, false)
+	if mainBuf.Len() >= 200 {
+		snap.TextExcerpt = strings.TrimSpace(mainBuf.String())
+	} else {
+		snap.TextExcerpt = strings.TrimSpace(fullBuf.String())
+	}
+}
+
+func appendBounded(buf *strings.Builder, txt string, maxChars int) {
+	if buf.Len() > 0 {
+		buf.WriteByte(' ')
+	}
+	remaining := maxChars - buf.Len()
+	if remaining <= 0 {
+		return
+	}
+	if len(txt) > remaining {
+		buf.WriteString(txt[:remaining])
+	} else {
+		buf.WriteString(txt)
+	}
+}
+
+func isBoilerplateRole(n *html.Node) bool {
+	for _, a := range n.Attr {
+		k := strings.ToLower(a.Key)
+		if k == "role" {
+			switch strings.ToLower(strings.TrimSpace(a.Val)) {
+			case "navigation", "banner", "contentinfo", "complementary", "dialog", "alertdialog", "menu", "menubar":
+				return true
+			}
+		}
+		if k == "aria-hidden" && strings.EqualFold(strings.TrimSpace(a.Val), "true") {
+			return true
+		}
+	}
+	return false
+}
+
+func handleLink(snap *PageSnapshot, n *html.Node) {
+	if snap.CanonicalURL != "" {
+		return
+	}
+	var rel, href string
+	for _, a := range n.Attr {
+		switch strings.ToLower(a.Key) {
+		case "rel":
+			rel = strings.ToLower(strings.TrimSpace(a.Val))
+		case "href":
+			href = strings.TrimSpace(a.Val)
+		}
+	}
+	if rel == "canonical" && (strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://")) {
+		snap.CanonicalURL = href
+	}
 }
 
 func handleMeta(snap *PageSnapshot, n *html.Node) {

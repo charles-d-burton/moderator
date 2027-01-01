@@ -2,6 +2,8 @@ package policy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -40,14 +42,78 @@ type Result struct {
 
 // LiveCounters holds lock-free atomic telemetry updated on every request.
 type LiveCounters struct {
-	Evaluations     atomic.Uint64
-	BlacklistHit    atomic.Uint64
-	WhitelistHit    atomic.Uint64
-	L1CacheHit      atomic.Uint64
-	SavedAICalls    atomic.Uint64
-	DomainsPromoted atomic.Uint64
-	AIAllowed       atomic.Uint64
-	AIBlocked       atomic.Uint64
+	Evaluations      atomic.Uint64
+	BlacklistHit     atomic.Uint64
+	WhitelistHit     atomic.Uint64
+	L1CacheHit       atomic.Uint64
+	SavedAICalls     atomic.Uint64
+	PreFilterSaved   atomic.Uint64
+	ContentHashSaved atomic.Uint64
+	SubresourceSaved atomic.Uint64
+	BudgetFallback   atomic.Uint64
+	DomainsPromoted  atomic.Uint64
+	AIAllowed        atomic.Uint64
+	AIBlocked        atomic.Uint64
+	LLMCalls         atomic.Uint64
+	PromptTokens     atomic.Uint64
+	CompletionTokens atomic.Uint64
+	CachedTokens     atomic.Uint64
+}
+
+// lockFreeBudget enforces per-minute call caps and daily UTC token budgets
+// using pure atomic CompareAndSwap operations (zero mutexes).
+type lockFreeBudget struct {
+	minuteSlot atomic.Int64
+	minuteCnt  atomic.Int64
+	daySlot    atomic.Int64
+	dayTokens  atomic.Int64
+}
+
+func (b *lockFreeBudget) tryConsumeCall(maxPerMin int, dailyBudget int64) (allowed bool, reason string) {
+	now := time.Now().UTC()
+	curDay := now.Unix() / 86400
+	if prev := b.daySlot.Load(); prev != curDay {
+		if b.daySlot.CompareAndSwap(prev, curDay) {
+			b.dayTokens.Store(0)
+		}
+	}
+	if dailyBudget > 0 && b.dayTokens.Load() >= dailyBudget {
+		return false, "daily_token_budget"
+	}
+	if maxPerMin > 0 {
+		curMin := now.Unix() / 60
+		if prev := b.minuteSlot.Load(); prev != curMin {
+			if b.minuteSlot.CompareAndSwap(prev, curMin) {
+				b.minuteCnt.Store(0)
+			}
+		}
+		if b.minuteCnt.Add(1) > int64(maxPerMin) {
+			b.minuteCnt.Add(-1)
+			return false, "rate_limit"
+		}
+	}
+	return true, ""
+}
+
+func (b *lockFreeBudget) addTokens(tokens int64) {
+	if tokens <= 0 {
+		return
+	}
+	curDay := time.Now().UTC().Unix() / 86400
+	if prev := b.daySlot.Load(); prev != curDay {
+		if b.daySlot.CompareAndSwap(prev, curDay) {
+			b.dayTokens.Store(0)
+		}
+	}
+	b.dayTokens.Add(tokens)
+}
+
+func (b *lockFreeBudget) dailyTokensUsed() int64 {
+	curDay := time.Now().UTC().Unix() / 86400
+	if b.daySlot.Load() != curDay {
+		return 0
+	}
+	return b.dayTokens.Load()
 }
 
 type cachedVerdict struct {
@@ -76,17 +142,20 @@ type flightDone struct {
 // Concurrent AI evaluations for the same URL are coalesced via a channel-based
 // CSP coordinator goroutine (zero mutexes anywhere).
 type Engine struct {
-	cfg       config.PolicyConfig
-	aiCfg     config.AIConfig
-	store     *store.Store
-	lists     *blocklist.Manager
-	mixedTrie *blocklist.DomainTrie
-	inspector *ai.ConfigurableInspector
-	logger    *slog.Logger
-	flightCh  chan flightReq
-	l1Cache   sync.Map // urlKey -> *cachedVerdict (lock-free HashTrieMap in Go 1.24+)
-	l1Size    atomic.Int64
-	Counters  LiveCounters
+	cfg              config.PolicyConfig
+	aiCfg            config.AIConfig
+	store            *store.Store
+	lists            *blocklist.Manager
+	mixedTrie        *blocklist.DomainTrie
+	inspector        *ai.ConfigurableInspector
+	logger           *slog.Logger
+	flightCh         chan flightReq
+	l1Cache          sync.Map // urlKey -> *cachedVerdict (lock-free HashTrieMap in Go 1.24+)
+	l1Size           atomic.Int64
+	contentHashCache sync.Map // sha256(domain+content) -> *cachedVerdict (bounded at 8192)
+	contentHashSize  atomic.Int64
+	budget           lockFreeBudget
+	Counters         LiveCounters
 }
 
 func NewEngine(
@@ -169,16 +238,86 @@ func (e *Engine) runFlightCoordinator() {
 	}
 }
 
-// InvalidateCache removes a single key (or clears L1 if key == "") after teacher overrides.
+// MaxContentChars returns the currently active maximum extracted character count
+// from the live inspector config.
+func (e *Engine) MaxContentChars() int {
+	if c := e.inspector.Config().MaxContentChars; c > 0 {
+		return c
+	}
+	return 2400
+}
+
+// DailyTokensUsed returns the number of LLM tokens consumed in the current UTC day.
+func (e *Engine) DailyTokensUsed() int64 {
+	return e.budget.dailyTokensUsed()
+}
+
+// InvalidateCache removes a single key (or clears L1 & content-hash caches if key == "") after overrides.
 func (e *Engine) InvalidateCache(urlKey string) {
 	if urlKey == "" {
 		e.l1Cache.Clear()
 		e.l1Size.Store(0)
+		e.contentHashCache.Clear()
+		e.contentHashSize.Store(0)
 		return
 	}
 	if _, loaded := e.l1Cache.LoadAndDelete(urlKey); loaded {
 		e.l1Size.Add(-1)
 	}
+}
+
+func (e *Engine) putContentHash(hash string, v store.Verdict) {
+	if hash == "" {
+		return
+	}
+	if e.contentHashSize.Load() > 8192 {
+		e.contentHashCache.Clear()
+		e.contentHashSize.Store(0)
+	}
+	if _, existed := e.contentHashCache.Swap(hash, &cachedVerdict{
+		verdict:   v,
+		expiresAt: v.ExpiresAt,
+	}); !existed {
+		e.contentHashSize.Add(1)
+	}
+}
+
+func (e *Engine) lookupContentHash(hash string) *store.Verdict {
+	if hash == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	if raw, ok := e.contentHashCache.Load(hash); ok {
+		cv := raw.(*cachedVerdict)
+		if now.Before(cv.expiresAt) {
+			v := cv.verdict
+			return &v
+		}
+		if _, loaded := e.contentHashCache.LoadAndDelete(hash); loaded {
+			e.contentHashSize.Add(-1)
+		}
+	}
+	return nil
+}
+
+func contentSignature(domain string, page ai.PageSnapshot) string {
+	excerpt := strings.TrimSpace(page.TextExcerpt)
+	title := strings.TrimSpace(page.Title)
+	if len(excerpt) < 80 && len(title) < 16 {
+		return ""
+	}
+	if len(excerpt) > 1024 {
+		excerpt = excerpt[:1024]
+	}
+	h := sha256.New()
+	h.Write([]byte(domain))
+	h.Write([]byte{0})
+	h.Write([]byte(title))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.Join(page.Headings, "|")))
+	h.Write([]byte{0})
+	h.Write([]byte(excerpt))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (e *Engine) putL1(v store.Verdict) {
@@ -414,9 +553,116 @@ func (e *Engine) EvaluateWithAI(ctx context.Context, page ai.PageSnapshot) Resul
 
 func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.PageSnapshot) Result {
 	domain := blocklist.NormalizeDomain(page.Domain)
-	dec, err := e.inspector.Inspect(ctx, page)
+	mixed := e.IsMixedContentDomain(domain)
+	liveCfg := e.inspector.Config()
+	isRemoteLLM := !strings.EqualFold(strings.TrimSpace(liveCfg.Provider), "heuristic") && strings.TrimSpace(liveCfg.Provider) != ""
+
+	// Optimization 1: Canonical URL cache hit!
+	// If HTML declared <link rel="canonical"> on the same domain, check cached verdicts
+	// under the canonical URL BEFORE calling the LLM.
+	canonicalKey := ""
+	if page.CanonicalURL != "" {
+		if cu, err := url.Parse(page.CanonicalURL); err == nil && blocklist.NormalizeDomain(cu.Hostname()) == domain {
+			ck := NormalizeURLKey(page.CanonicalURL, domain)
+			if ck != urlKey {
+				canonicalKey = ck
+				if v := e.lookupVerdict(ctx, canonicalKey); v != nil {
+					e.Counters.SavedAICalls.Add(1)
+					alias := *v
+					alias.URLKey = urlKey
+					e.putL1(alias)
+					return Result{
+						Action:     Action(v.Action),
+						Source:     "cache",
+						Category:   v.Category,
+						Reason:     v.Reason,
+						Confidence: v.Confidence,
+						Scope:      v.Scope,
+						URLKey:     canonicalKey,
+					}
+				}
+			}
+		}
+	}
+
+	// Optimization 2: Content-hash deduplication!
+	// Pages with identical extracted title/headings/body on the same domain (e.g., session params,
+	// AMP mirrors, pagination duplicates) reuse the prior verdict with 0 LLM tokens.
+	sig := contentSignature(domain, page)
+	if v := e.lookupContentHash(sig); v != nil {
+		e.Counters.SavedAICalls.Add(1)
+		e.Counters.ContentHashSaved.Add(1)
+		alias := *v
+		alias.URLKey = urlKey
+		e.putL1(alias)
+		return Result{
+			Action:     Action(v.Action),
+			Source:     "cache",
+			Category:   v.Category,
+			Reason:     v.Reason,
+			Confidence: v.Confidence,
+			Scope:      v.Scope,
+			URLKey:     urlKey,
+		}
+	}
+
+	var dec ai.Decision
+	var err error
+	source := "ai"
+	providerLabel := e.inspector.Name()
+
+	// Optimization 3: Two-tier Local Pre-Filter (when using a real LLM).
+	// Resolves unambiguous explicit unsafe pages and clean .edu/.gov domains with 0 LLM tokens!
+	if isRemoteLLM && liveCfg.LocalPreFilterEnabled() {
+		if preDec, matched := ai.LocalPreFilter(page, mixed); matched {
+			dec = preDec
+			source = "pre_filter"
+			providerLabel = "local:pre_filter"
+			e.Counters.SavedAICalls.Add(1)
+			e.Counters.PreFilterSaved.Add(1)
+		}
+	}
+
+	// Optimization 4: Per-minute call cap & daily token budget guardrails.
+	if source == "ai" {
+		if isRemoteLLM {
+			if ok, budgetReason := e.budget.tryConsumeCall(liveCfg.MaxCallsPerMinute, liveCfg.DailyTokenBudget); !ok {
+				e.Counters.BudgetFallback.Add(1)
+				e.Counters.SavedAICalls.Add(1)
+				e.logger.Warn("LLM budget/rate guardrail triggered; falling back to local heuristic",
+					"reason", budgetReason,
+					"url", page.URL,
+					"daily_tokens_used", e.budget.dailyTokensUsed(),
+					"daily_token_budget", liveCfg.DailyTokenBudget,
+					"max_calls_per_minute", liveCfg.MaxCallsPerMinute,
+				)
+				h := ai.NewHeuristicInspector(liveCfg)
+				dec, err = h.Inspect(ctx, page)
+				source = "ai_budget_fallback"
+				providerLabel = "heuristic:budget_fallback"
+			} else {
+				dec, err = e.inspector.Inspect(ctx, page)
+				if err == nil {
+					e.Counters.LLMCalls.Add(1)
+					if dec.Usage.PromptTokens > 0 {
+						e.Counters.PromptTokens.Add(uint64(dec.Usage.PromptTokens))
+					}
+					if dec.Usage.CompletionTokens > 0 {
+						e.Counters.CompletionTokens.Add(uint64(dec.Usage.CompletionTokens))
+					}
+					if dec.Usage.CachedTokens > 0 {
+						e.Counters.CachedTokens.Add(uint64(dec.Usage.CachedTokens))
+					}
+					e.budget.addTokens(dec.Usage.PromptTokens + dec.Usage.CompletionTokens)
+				}
+			}
+		} else {
+			dec, err = e.inspector.Inspect(ctx, page)
+		}
+	}
+
 	if err != nil {
-		e.logger.Warn("AI inspection failed", "url", page.URL, "provider", e.inspector.Name(), "err", err)
+		e.logger.Warn("AI inspection failed", "url", page.URL, "provider", providerLabel, "err", err)
 		return e.fallbackOnError(urlKey, err)
 	}
 
@@ -438,16 +684,19 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 	}
 
 	e.logger.Info("AI inspected page",
-		"provider", e.inspector.Name(),
+		"provider", providerLabel,
+		"source", source,
 		"action", string(action),
 		"domain", domain,
 		"url", page.URL,
 		"category", dec.Category,
 		"confidence", dec.Confidence,
+		"prompt_tokens", dec.Usage.PromptTokens,
+		"completion_tokens", dec.Usage.CompletionTokens,
+		"cached_tokens", dec.Usage.CachedTokens,
 		"reason", reason,
 	)
 
-	mixed := e.IsMixedContentDomain(domain)
 	scope := dec.Scope
 	// Mixed platforms (YouTube, Reddit, Medium, etc.) NEVER remember domain-wide verdicts.
 	if mixed || scope != "domain" {
@@ -478,7 +727,7 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 		URLKey:     saveKey,
 		Domain:     domain,
 		Action:     string(action),
-		Source:     "ai",
+		Source:     source,
 		Category:   dec.Category,
 		Confidence: dec.Confidence,
 		Reason:     reason,
@@ -487,6 +736,15 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 	}
 	_ = e.store.SaveVerdict(ctx, verdict)
 	e.putL1(verdict)
+	if canonicalKey != "" && scope == "page" {
+		canonVerdict := verdict
+		canonVerdict.URLKey = canonicalKey
+		_ = e.store.SaveVerdict(ctx, canonVerdict)
+		e.putL1(canonVerdict)
+	}
+	if sig != "" {
+		e.putContentHash(sig, verdict)
+	}
 
 	// Token-saving smart domain auto-promotion:
 	// On non-mixed domains, once N distinct pages have been allowed with 0 blocked pages,
@@ -524,7 +782,7 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 
 	return Result{
 		Action:     action,
-		Source:     "ai",
+		Source:     source,
 		Category:   dec.Category,
 		Reason:     reason,
 		Confidence: dec.Confidence,
@@ -638,8 +896,7 @@ func NormalizeURLKey(rawURL, fallbackDomain string) string {
 
 	keepKeys := make([]string, 0, len(q))
 	for k := range q {
-		lk := strings.ToLower(k)
-		if strings.HasPrefix(lk, "utm_") || lk == "fbclid" || lk == "gclid" || lk == "mc_cid" || lk == "mc_eid" || lk == "ref" {
+		if isNoisyQueryParam(strings.ToLower(k)) {
 			continue
 		}
 		keepKeys = append(keepKeys, k)
@@ -655,4 +912,21 @@ func NormalizeURLKey(rawURL, fallbackDomain string) string {
 		parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(strings.Join(vals, ",")))
 	}
 	return host + path + "?" + strings.Join(parts, "&")
+}
+
+// isNoisyQueryParam returns true for tracking, analytics, cache-buster, or
+// session-token query parameters that do not change a page's semantic content.
+func isNoisyQueryParam(lk string) bool {
+	if strings.HasPrefix(lk, "utm_") || strings.HasPrefix(lk, "fb_") || strings.HasPrefix(lk, "hsa_") {
+		return true
+	}
+	switch lk {
+	case "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "yclid", "igshid",
+		"mc_cid", "mc_eid", "ref", "ref_src", "ref_url", "srsltid", "si",
+		"_ga", "_gl", "_hsenc", "_hsmi", "ved", "ei", "oq", "gs_lcrp",
+		"sourceid", "usg", "sa", "sid", "seq", "cb", "cachebust", "nonce",
+		"ts", "timestamp", "hl", "ie", "oe", "client", "channel":
+		return true
+	}
+	return false
 }

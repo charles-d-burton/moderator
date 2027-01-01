@@ -94,6 +94,13 @@ func (o *OpenAIInspector) Name() string {
 	return "openai:" + o.cfg.Model
 }
 
+func outputTokenCap(cfg config.AIConfig) int {
+	if cfg.MaxOutputTokens > 0 {
+		return cfg.MaxOutputTokens
+	}
+	return 180
+}
+
 func (o *OpenAIInspector) Inspect(ctx context.Context, page PageSnapshot) (Decision, error) {
 	base := strings.TrimRight(o.cfg.Endpoint, "/")
 	if base == "" {
@@ -103,6 +110,7 @@ func (o *OpenAIInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 	if model == "" {
 		model = "gpt-4o-mini"
 	}
+	maxOut := outputTokenCap(o.cfg)
 
 	payload := map[string]any{
 		"model":       model,
@@ -114,6 +122,12 @@ func (o *OpenAIInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 			{"role": "system", "content": BuildSystemPrompt(o.cfg)},
 			{"role": "user", "content": BuildUserPrompt(page)},
 		},
+	}
+	lowerModel := strings.ToLower(model)
+	if strings.HasPrefix(lowerModel, "o1") || strings.HasPrefix(lowerModel, "o3") || strings.HasPrefix(lowerModel, "o4") || strings.HasPrefix(lowerModel, "gpt-5") {
+		payload["max_completion_tokens"] = maxOut
+	} else {
+		payload["max_tokens"] = maxOut
 	}
 
 	raw, err := json.Marshal(payload)
@@ -153,6 +167,13 @@ func (o *OpenAIInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens        int64 `json:"prompt_tokens"`
+			CompletionTokens    int64 `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return Decision{}, fmt.Errorf("decode openai response: %w", err)
@@ -160,7 +181,16 @@ func (o *OpenAIInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 	if len(parsed.Choices) == 0 {
 		return Decision{}, errors.New("openai returned empty choices")
 	}
-	return ParseDecisionJSON(parsed.Choices[0].Message.Content)
+	dec, err := ParseDecisionJSON(parsed.Choices[0].Message.Content)
+	if err != nil {
+		return Decision{}, err
+	}
+	dec.Usage = TokenUsage{
+		PromptTokens:     parsed.Usage.PromptTokens,
+		CompletionTokens: parsed.Usage.CompletionTokens,
+		CachedTokens:     parsed.Usage.PromptTokensDetails.CachedTokens,
+	}
+	return dec, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -187,11 +217,14 @@ func (o *OllamaInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 	}
 
 	payload := map[string]any{
-		"model":  model,
-		"stream": false,
-		"format": "json",
+		"model":      model,
+		"stream":     false,
+		"format":     "json",
+		"keep_alive": "10m",
 		"options": map[string]any{
 			"temperature": 0.1,
+			"num_predict": outputTokenCap(o.cfg),
+			"num_ctx":     2048,
 		},
 		"messages": []map[string]string{
 			{"role": "system", "content": BuildSystemPrompt(o.cfg)},
@@ -231,11 +264,21 @@ func (o *OllamaInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		PromptEvalCount int64 `json:"prompt_eval_count"`
+		EvalCount       int64 `json:"eval_count"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return Decision{}, fmt.Errorf("decode ollama response: %w", err)
 	}
-	return ParseDecisionJSON(parsed.Message.Content)
+	dec, err := ParseDecisionJSON(parsed.Message.Content)
+	if err != nil {
+		return Decision{}, err
+	}
+	dec.Usage = TokenUsage{
+		PromptTokens:     parsed.PromptEvalCount,
+		CompletionTokens: parsed.EvalCount,
+	}
+	return dec, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -263,9 +306,15 @@ func (a *AnthropicInspector) Inspect(ctx context.Context, page PageSnapshot) (De
 
 	payload := map[string]any{
 		"model":       model,
-		"max_tokens":  512,
+		"max_tokens":  outputTokenCap(a.cfg),
 		"temperature": 0.1,
-		"system":      BuildSystemPrompt(a.cfg),
+		"system": []map[string]any{
+			{
+				"type":          "text",
+				"text":          BuildSystemPrompt(a.cfg),
+				"cache_control": map[string]string{"type": "ephemeral"},
+			},
+		},
 		"messages": []map[string]string{
 			{"role": "user", "content": BuildUserPrompt(page)},
 		},
@@ -306,13 +355,27 @@ func (a *AnthropicInspector) Inspect(ctx context.Context, page PageSnapshot) (De
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
+		Usage struct {
+			InputTokens          int64 `json:"input_tokens"`
+			OutputTokens         int64 `json:"output_tokens"`
+			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return Decision{}, fmt.Errorf("decode anthropic response: %w", err)
 	}
 	for _, blk := range parsed.Content {
 		if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
-			return ParseDecisionJSON(blk.Text)
+			dec, err := ParseDecisionJSON(blk.Text)
+			if err != nil {
+				return Decision{}, err
+			}
+			dec.Usage = TokenUsage{
+				PromptTokens:     parsed.Usage.InputTokens,
+				CompletionTokens: parsed.Usage.OutputTokens,
+				CachedTokens:     parsed.Usage.CacheReadInputTokens,
+			}
+			return dec, nil
 		}
 	}
 	return Decision{}, errors.New("anthropic returned no text content")
@@ -341,6 +404,18 @@ func (g *GeminiInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 		model = "gemini-2.5-flash"
 	}
 
+	genCfg := map[string]any{
+		"temperature":      0.1,
+		"maxOutputTokens":  outputTokenCap(g.cfg),
+		"responseMimeType": "application/json",
+	}
+	// Disable hidden chain-of-thought reasoning tokens on Gemini 2.5 Flash models so
+	// fast webpage classification costs ~85% fewer tokens and responds in ~300ms.
+	lowerModel := strings.ToLower(model)
+	if strings.Contains(lowerModel, "2.5") && strings.Contains(lowerModel, "flash") {
+		genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 0}
+	}
+
 	payload := map[string]any{
 		"systemInstruction": map[string]any{
 			"parts": []map[string]string{
@@ -355,10 +430,7 @@ func (g *GeminiInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 				},
 			},
 		},
-		"generationConfig": map[string]any{
-			"temperature":      0.1,
-			"responseMimeType": "application/json",
-		},
+		"generationConfig": genCfg,
 	}
 
 	raw, err := json.Marshal(payload)
@@ -401,6 +473,11 @@ func (g *GeminiInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
+		UsageMetadata struct {
+			PromptTokenCount        int64 `json:"promptTokenCount"`
+			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return Decision{}, fmt.Errorf("decode gemini response: %w", err)
@@ -408,7 +485,74 @@ func (g *GeminiInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
 		return Decision{}, errors.New("gemini returned empty candidates")
 	}
-	return ParseDecisionJSON(parsed.Candidates[0].Content.Parts[0].Text)
+	dec, err := ParseDecisionJSON(parsed.Candidates[0].Content.Parts[0].Text)
+	if err != nil {
+		return Decision{}, err
+	}
+	dec.Usage = TokenUsage{
+		PromptTokens:     parsed.UsageMetadata.PromptTokenCount,
+		CompletionTokens: parsed.UsageMetadata.CandidatesTokenCount,
+		CachedTokens:     parsed.UsageMetadata.CachedContentTokenCount,
+	}
+	return dec, nil
+}
+
+// LocalPreFilter performs a fast, high-precision zero-token triage pass before
+// invoking a remote or GPU-backed LLM. It returns (decision, true) ONLY for
+// unambiguous cases: explicit unsafe phrases or clean academic/gov domains.
+// Everything ambiguous returns (_, false) so the configured LLM inspects it.
+func LocalPreFilter(page PageSnapshot, mixedDomain bool) (Decision, bool) {
+	corpus := strings.ToLower(strings.Join([]string{
+		page.URL,
+		page.Title,
+		page.MetaDescription,
+		strings.Join(page.Headings, " "),
+		page.TextExcerpt,
+	}, " "))
+
+	// 1. High-confidence explicit unsafe phrases -> fast-block without spending LLM tokens.
+	blockSignals := []struct {
+		category string
+		terms    []string
+	}{
+		{"adult", []string{"explicit adult", "adult videos", "18+ only", "pornhub", "xvideos", "onlyfans"}},
+		{"gambling", []string{"online casino", "sports betting", "slot machine", "blackjack real money", "poker jackpot"}},
+		{"malware", []string{"crack keygen", "free hack tool", "ddos booter", "phishing kit", "unblocked proxy bypass"}},
+		{"gaming", []string{"unblocked games", "play free arcade games", "browser shooter game", "play now free online game"}},
+	}
+	for _, sig := range blockSignals {
+		for _, term := range sig.terms {
+			if strings.Contains(corpus, term) {
+				return Decision{
+					Allow:               false,
+					Category:            sig.category,
+					Confidence:          0.95,
+					Reason:              fmt.Sprintf("Local pre-filter fast-blocked unambiguous %s content (%q) without LLM tokens.", sig.category, term),
+					Scope:               "page",
+					SuggestedTTLSeconds: 21600,
+				}, true
+			}
+		}
+	}
+
+	// 2. High-confidence institutional academic/government domains (non-mixed) with clean text.
+	if !mixedDomain {
+		dom := strings.ToLower(page.Domain)
+		if strings.HasSuffix(dom, ".edu") || strings.HasSuffix(dom, ".gov") ||
+			strings.HasSuffix(dom, ".mil") || strings.HasSuffix(dom, ".ac.uk") ||
+			strings.HasSuffix(dom, ".edu.au") {
+			return Decision{
+				Allow:               true,
+				Category:            "academic",
+				Confidence:          0.95,
+				Reason:              "Local pre-filter fast-allowed verified academic/government domain with no unsafe signals (0 LLM tokens).",
+				Scope:               "domain",
+				SuggestedTTLSeconds: 86400 * 14,
+			}, true
+		}
+	}
+
+	return Decision{}, false
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +561,11 @@ func (g *GeminiInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 
 type HeuristicInspector struct {
 	cfg config.AIConfig
+}
+
+// NewHeuristicInspector constructs an offline heuristic inspector (used as fallback or budget guardrail).
+func NewHeuristicInspector(cfg config.AIConfig) *HeuristicInspector {
+	return &HeuristicInspector{cfg: cfg}
 }
 
 func (h *HeuristicInspector) Name() string {

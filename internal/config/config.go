@@ -144,19 +144,33 @@ type PolicyConfig struct {
 }
 
 type AIConfig struct {
-	Provider        string            `yaml:"provider"`          // openai, ollama, anthropic, gemini, heuristic
-	Model           string            `yaml:"model"`             // e.g. gpt-4o-mini, llama3.2, claude-3-5-haiku-latest, gemini-2.5-flash
-	Endpoint        string            `yaml:"endpoint"`          // Custom base URL (OpenAI-compatible / Ollama / vLLM)
-	APIKey          string            `yaml:"api_key"`           // Literal key or overridden by env var
-	APIKeyEnv       string            `yaml:"api_key_env"`       // Env var name holding API key (e.g. OPENAI_API_KEY)
-	TimeoutSecs     int               `yaml:"timeout_secs"`      // Per-inspection timeout
-	MaxContentChars int               `yaml:"max_content_chars"` // Max extracted page text sent to the AI
-	GradeLevel      string            `yaml:"grade_level"`       // e.g. "K-12", "Middle School (6-8)", "High School (9-12)"
-	AllowedTopics   []string          `yaml:"allowed_topics"`
-	BlockedTopics   []string          `yaml:"blocked_topics"`
-	CustomPrompt    string            `yaml:"custom_prompt"`
-	ExtraHeaders    map[string]string `yaml:"extra_headers"`
+	Provider          string            `yaml:"provider" json:"provider"`                       // openai, ollama, anthropic, gemini, heuristic
+	Model             string            `yaml:"model" json:"model"`                             // e.g. gpt-4o-mini, llama3.2, claude-3-5-haiku-latest, gemini-2.5-flash
+	Endpoint          string            `yaml:"endpoint" json:"endpoint"`                       // Custom base URL (OpenAI-compatible / Ollama / vLLM)
+	APIKey            string            `yaml:"api_key" json:"api_key,omitempty"`               // Literal key or overridden by env var
+	APIKeyEnv         string            `yaml:"api_key_env" json:"api_key_env,omitempty"`       // Env var name holding API key (e.g. OPENAI_API_KEY)
+	TimeoutSecs       int               `yaml:"timeout_secs" json:"timeout_secs"`               // Per-inspection timeout
+	MaxContentChars   int               `yaml:"max_content_chars" json:"max_content_chars"`     // Max extracted page text sent to the AI (default 2400)
+	MaxOutputTokens   int               `yaml:"max_output_tokens" json:"max_output_tokens"`     // Hard output token cap per decision JSON (default 180)
+	LocalPreFilter    *bool             `yaml:"local_pre_filter" json:"local_pre_filter"`       // Fast local triage for obvious .edu/.gov & explicit unsafe pages before calling LLM (default true)
+	MaxCallsPerMinute int               `yaml:"max_calls_per_minute" json:"max_calls_per_minute"` // Rate cap per minute before falling back to local heuristic (default 60, 0=unlimited)
+	DailyTokenBudget  int64             `yaml:"daily_token_budget" json:"daily_token_budget"`   // Max total LLM tokens/day before falling back to local heuristic (0=unlimited)
+	GradeLevel        string            `yaml:"grade_level" json:"grade_level"`                 // e.g. "K-12", "Middle School (6-8)", "High School (9-12)"
+	AllowedTopics     []string          `yaml:"allowed_topics" json:"allowed_topics,omitempty"`
+	BlockedTopics     []string          `yaml:"blocked_topics" json:"blocked_topics,omitempty"`
+	CustomPrompt      string            `yaml:"custom_prompt" json:"custom_prompt"`
+	ExtraHeaders      map[string]string `yaml:"extra_headers" json:"extra_headers,omitempty"`
 }
+
+// LocalPreFilterEnabled reports whether the fast local pre-filter is active (defaults to true).
+func (c AIConfig) LocalPreFilterEnabled() bool {
+	if c.LocalPreFilter == nil {
+		return true
+	}
+	return *c.LocalPreFilter
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 // AuthConfig configures local password authentication and OIDC/OAuth2 SSO providers
 // (Google Workspace, Microsoft Entra ID, Okta, or any standard OIDC provider).
@@ -275,7 +289,7 @@ func Default() *Config {
 			BlockedCacheTTL:        "6h",
 			FailClosed:             true,
 			MinConfidenceToAllow:   0.65,
-			DomainPromoteThreshold: 3,
+			DomainPromoteThreshold: 2,
 			MixedContentDomains: []string{
 				"youtube.com",
 				"youtu.be",
@@ -332,13 +346,17 @@ func Default() *Config {
 			},
 		},
 		AI: AIConfig{
-			Provider:        "auto", // Auto-detects API key env vars -> local Ollama -> offline heuristic
-			Model:           "",     // Auto-selected per provider
-			Endpoint:        "",
-			APIKeyEnv:       "MODERATOR_AI_API_KEY",
-			TimeoutSecs:     15,
-			MaxContentChars: 6000,
-			GradeLevel:      "K-12",
+			Provider:          "auto", // Auto-detects API key env vars -> local Ollama -> offline heuristic
+			Model:             "",     // Auto-selected per provider
+			Endpoint:          "",
+			APIKeyEnv:         "MODERATOR_AI_API_KEY",
+			TimeoutSecs:       15,
+			MaxContentChars:   2400,
+			MaxOutputTokens:   180,
+			LocalPreFilter:    boolPtr(true),
+			MaxCallsPerMinute: 60,
+			DailyTokenBudget:  0,
+			GradeLevel:        "K-12",
 			AllowedTopics: []string{
 				"news and journalism",
 				"academic and scholarly articles",

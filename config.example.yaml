@@ -48,6 +48,10 @@ ai:
   # model: gpt-4o-mini       # Auto-picked per provider if omitted
   # endpoint: http://127.0.0.1:11434
   # custom_prompt: "Allow coding tutorials and museum archives."
+  # max_content_chars: 2400  # Compact main/article text budget per page
+  # local_pre_filter: true   # Fast-resolve clean .edu/.gov & explicit unsafe pages (0 LLM tokens)
+  # max_calls_per_minute: 60 # Rate cap before graceful fallback to local heuristic (0 = unlimited)
+  # daily_token_budget: 0    # Optional daily UTC token cap (0 = unlimited)
 
 # Teacher & Administrator Portal authentication.
 # Local admin login works out of the box (set MODERATOR_ADMIN_PASSWORD in env

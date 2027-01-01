@@ -954,7 +954,14 @@
             <label>Endpoint <input id="aiEndpoint" type="text" placeholder="Optional (e.g. http://127.0.0.1:11434)"></label>
             <label>Grade Level <input id="aiGrade" type="text" placeholder="K-12"></label>
             <label><span id="aiKeyLabel">API Key</span> <input id="aiKey" type="password" placeholder="leave blank to keep"></label>
+            <label>Max Content Chars <input id="aiMaxChars" type="number" min="400" max="20000" step="200" placeholder="2400"></label>
+            <label>Max LLM Calls / Min <input id="aiMaxCallsMin" type="number" min="0" max="10000" placeholder="60 (0 = unlimited)"></label>
+            <label>Daily Token Budget <input id="aiDailyBudget" type="number" min="0" step="10000" placeholder="0 = unlimited"></label>
           </div>
+          <label class="row" style="margin-bottom:0.75rem;gap:0.55rem;cursor:pointer;font-size:0.9rem">
+            <input id="aiPreFilter" type="checkbox" style="width:auto;margin:0">
+            <span><strong>Smart Local Pre-Filter</strong> — fast-resolve clean <code>.edu</code>/<code>.gov</code> pages and unambiguous unsafe pages locally (0 LLM tokens)</span>
+          </label>
           <textarea id="aiPrompt" placeholder="Additional district policy instructions..."></textarea>
           <div class="row" style="margin-top:0.85rem">
             <button class="btn" onclick="saveAI()">Save AI Settings</button>
@@ -1055,13 +1062,19 @@ async function loadOverview() {
   const d = await api("/api/overview");
   const st = d.stats;
   document.getElementById("revBadge").innerHTML = st.pending_reviews > 0 ? `<span class="pill pending">${st.pending_reviews}</span>` : "";
+  const lc = d.live_counters;
+  const totalSaved = lc.saved_ai_calls + lc.subresource_saved + st.cache_hits;
+  const totalTokens = lc.prompt_tokens + lc.completion_tokens;
+  const budgetSub = lc.daily_token_budget > 0
+    ? `${lc.daily_tokens_used.toLocaleString()} / ${lc.daily_token_budget.toLocaleString()} today (${lc.budget_fallback} fallbacks)`
+    : `${lc.llm_calls.toLocaleString()} LLM calls · ${lc.cached_tokens.toLocaleString()} cached tok`;
   const cards = [
     ["Inspected Requests", st.total_requests, `${d.active_connections} active tunnels`, "accent-primary"],
     ["Blocked (Blacklist)", st.blocked_blacklist, `${d.feed_domains.toLocaleString()} active feed domains`, ""],
     ["AI Allowed / Blocked", `${st.ai_allowed} / ${st.ai_blocked}`, `${d.ai_inspector} (${d.ai_grade_level})`, "accent-secondary"],
-    ["Classrooms & Students", `${st.classroom_count} / ${st.student_count}`, CURRENT_USER.role === "admin" ? "District-wide" : "Assigned to you", ""],
-    ["Pending Reviews", st.pending_reviews, `${st.whitelist_rules} whitelist rules`, ""],
-    ["AI Calls Saved", d.live_counters.saved_ai_calls + st.cache_hits, `${st.cached_verdicts} remembered (${d.live_counters.domains_promoted} auto-promoted)`, ""]
+    ["LLM Tokens Used", totalTokens.toLocaleString(), budgetSub, ""],
+    ["LLM Calls Saved", totalSaved.toLocaleString(), `${st.cached_verdicts} cached · ${lc.domains_promoted} auto-promoted · ${lc.pre_filter_saved} pre-filter · ${lc.subresource_saved} noise · ${lc.content_hash_saved} dedup`, ""],
+    ["Classrooms & Reviews", `${st.classroom_count} / ${st.pending_reviews} pending`, `${st.student_count} students · ${st.whitelist_rules} whitelist rules`, ""]
   ];
   document.getElementById("statGrid").innerHTML = cards.map(([l,v,s,cls]) =>
     `<div class="stat ${cls}"><label>${esc(l)}</label><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`
@@ -1438,6 +1451,10 @@ async function loadAI() {
   document.getElementById("aiEndpoint").value = c.endpoint || "";
   document.getElementById("aiGrade").value = c.grade_level || "K-12";
   document.getElementById("aiPrompt").value = c.custom_prompt || "";
+  document.getElementById("aiMaxChars").value = c.max_content_chars || 2400;
+  document.getElementById("aiMaxCallsMin").value = c.max_calls_per_minute ?? 60;
+  document.getElementById("aiDailyBudget").value = c.daily_token_budget ?? 0;
+  document.getElementById("aiPreFilter").checked = d.local_pre_filter !== false;
   document.getElementById("aiActiveBadge").textContent = "Active: " + (d.active_name || c.provider);
   document.getElementById("aiKeyLabel").textContent = d.has_api_key ? "API Key (saved)" : "API Key";
 }
@@ -1455,7 +1472,11 @@ async function saveAI() {
         endpoint: document.getElementById("aiEndpoint").value,
         api_key: document.getElementById("aiKey").value,
         grade_level: document.getElementById("aiGrade").value,
-        custom_prompt: document.getElementById("aiPrompt").value
+        custom_prompt: document.getElementById("aiPrompt").value,
+        max_content_chars: Number(document.getElementById("aiMaxChars").value || 2400),
+        max_calls_per_minute: Number(document.getElementById("aiMaxCallsMin").value || 0),
+        daily_token_budget: Number(document.getElementById("aiDailyBudget").value || 0),
+        local_pre_filter: document.getElementById("aiPreFilter").checked
       })
     });
     document.getElementById("aiKey").value = "";

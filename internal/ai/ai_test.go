@@ -119,3 +119,119 @@ func TestAllHTTPProviders(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenOptimizationExtractorAndProviders(t *testing.T) {
+	rawHTML := `<!doctype html>
+<html>
+<head>
+  <title>Organic Chemistry Notes</title>
+  <link rel="canonical" href="https://chem.example.org/alkenes">
+</head>
+<body>
+  <header>Sign Up For Newsletter</header>
+  <aside>Sponsored Sidebar Ad Stuff</aside>
+  <div role="dialog">Accept All Cookies Banner</div>
+  <main>
+    <article>
+      <h1>Alkenes and Double Bonds</h1>
+      <p>` + strings.Repeat("Carbon-carbon double bonds undergo electrophilic addition reactions in organic chemistry. ", 4) + `</p>
+    </article>
+  </main>
+  <form><label>Subscribe Email</label></form>
+</body>
+</html>`
+
+	snap := ExtractPage("https://chem.example.org/alkenes?sid=999&utm_source=x", "chem.example.org", "text/html", 200, []byte(rawHTML), 2400)
+	if snap.CanonicalURL != "https://chem.example.org/alkenes" {
+		t.Fatalf("expected canonical URL extracted, got %q", snap.CanonicalURL)
+	}
+	for _, banned := range []string{"Newsletter", "Sponsored Sidebar", "Accept All Cookies", "Subscribe Email"} {
+		if strings.Contains(snap.TextExcerpt, banned) {
+			t.Errorf("boilerplate %q leaked into extracted text: %q", banned, snap.TextExcerpt)
+		}
+	}
+	if !strings.Contains(snap.TextExcerpt, "electrophilic addition") {
+		t.Errorf("expected <main>/<article> text extracted, got %q", snap.TextExcerpt)
+	}
+
+	// Verify Gemini 2.5 Flash disables thinkingBudget and parses usageMetadata.
+	var sawThinkingZero bool
+	var sawAnthropicCache bool
+	decisionJSON := `{"allow":true,"category":"academic","confidence":0.95,"reason":"Chemistry notes","scope":"domain","suggested_ttl_seconds":86400}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, ":generateContent") {
+			if gc, ok := body["generationConfig"].(map[string]any); ok {
+				if tc, ok := gc["thinkingConfig"].(map[string]any); ok && tc["thinkingBudget"] == float64(0) {
+					sawThinkingZero = true
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{
+					{"content": map[string]any{"parts": []map[string]string{{"text": decisionJSON}}}},
+				},
+				"usageMetadata": map[string]any{
+					"promptTokenCount":        210,
+					"candidatesTokenCount":    42,
+					"cachedContentTokenCount": 120,
+				},
+			})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/v1/messages") {
+			if sysBlocks, ok := body["system"].([]any); ok && len(sysBlocks) > 0 {
+				if blk, ok := sysBlocks[0].(map[string]any); ok && blk["cache_control"] != nil {
+					sawAnthropicCache = true
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": []map[string]string{{"type": "text", "text": decisionJSON}},
+				"usage": map[string]any{
+					"input_tokens":            190,
+					"output_tokens":           38,
+					"cache_read_input_tokens": 110,
+				},
+			})
+			return
+		}
+		http.Error(w, "unexpected path", http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	gem, _ := NewInspector(config.AIConfig{Provider: "gemini", Model: "gemini-2.5-flash", Endpoint: srv.URL, APIKey: "k"})
+	dec, err := gem.Inspect(context.Background(), snap)
+	if err != nil {
+		t.Fatalf("gemini inspect: %v", err)
+	}
+	if !sawThinkingZero {
+		t.Errorf("expected Gemini 2.5 Flash request to set thinkingConfig.thinkingBudget=0")
+	}
+	if dec.Usage.PromptTokens != 210 || dec.Usage.CompletionTokens != 42 || dec.Usage.CachedTokens != 120 {
+		t.Errorf("unexpected Gemini token usage: %+v", dec.Usage)
+	}
+
+	anth, _ := NewInspector(config.AIConfig{Provider: "anthropic", Model: "claude-3-5-haiku-latest", Endpoint: srv.URL, APIKey: "k"})
+	decA, err := anth.Inspect(context.Background(), snap)
+	if err != nil {
+		t.Fatalf("anthropic inspect: %v", err)
+	}
+	if !sawAnthropicCache {
+		t.Errorf("expected Anthropic system prompt to include ephemeral cache_control")
+	}
+	if decA.Usage.PromptTokens != 190 || decA.Usage.CompletionTokens != 38 || decA.Usage.CachedTokens != 110 {
+		t.Errorf("unexpected Anthropic token usage: %+v", decA.Usage)
+	}
+
+	// Verify LocalPreFilter handles obvious .edu and explicit casino while escalating ambiguous .com.
+	if d, ok := LocalPreFilter(PageSnapshot{Domain: "ocw.mit.edu", Title: "Linear Algebra"}, false); !ok || !d.Allow || d.Scope != "domain" {
+		t.Errorf("expected LocalPreFilter to allow .edu domain, got ok=%v dec=%+v", ok, d)
+	}
+	if d, ok := LocalPreFilter(PageSnapshot{Domain: "bet.example", TextExcerpt: "Play online casino and slot machine"}, false); !ok || d.Allow {
+		t.Errorf("expected LocalPreFilter to fast-block explicit casino, got ok=%v dec=%+v", ok, d)
+	}
+	if _, ok := LocalPreFilter(PageSnapshot{Domain: "randomblog.com", Title: "Daily Post", TextExcerpt: "Just some general commentary."}, false); ok {
+		t.Errorf("expected LocalPreFilter to escalate ambiguous .com page to LLM")
+	}
+}

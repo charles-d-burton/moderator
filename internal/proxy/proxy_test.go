@@ -303,3 +303,121 @@ func TestWhitelistedDomainSkipsTLSMITM(t *testing.T) {
 		t.Fatalf("expected original far-end TLS certificate untouched, got MITM cert")
 	}
 }
+
+func TestProxySkipsLLMForNonPageNoiseAndStaticAssets(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = io.WriteString(w, "console.log('ok');")
+		case "/complete/search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `["ocw",["ocw.mit.edu"]]`)
+		case "/missing":
+			http.NotFound(w, r)
+		case "/ping":
+			w.WriteHeader(http.StatusNoContent)
+		case "/article":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<!doctype html><html><head><title>History Article</title></head><body><main><p>World history study guide for students.</p></main></body></html>`)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer origin.Close()
+
+	var llmCalls atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]string{
+				"content": `{"allow":true,"category":"academic","confidence":0.94,"reason":"History study guide","scope":"page","suggested_ttl_seconds":3600}`,
+			},
+		})
+	}))
+	defer mockLLM.Close()
+
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	schoolCA, _ := ca.LoadOrCreate(config.CAConfig{})
+	lists := blocklist.NewManager(config.BlocklistConfig{}, st, nil)
+	aiCfg := config.AIConfig{Provider: "ollama", Model: "test", Endpoint: mockLLM.URL}
+	ins, _ := ai.NewConfigurableInspector(aiCfg)
+	eng := policy.NewEngine(config.Default().Policy, aiCfg, st, lists, ins, nil)
+
+	proxyCfg := config.Default().Proxy
+	proxyCfg.ExplicitAddr = ""
+	proxyCfg.InspectInterstitialEnabled = false
+	proxySrv := NewServer(proxyCfg, aiCfg, schoolCA, lists, eng, nil)
+	proxyHTTP := httptest.NewServer(proxySrv)
+	defer proxyHTTP.Close()
+
+	proxyURL, _ := url.Parse(proxyHTTP.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	// None of these should burn an LLM call:
+	// 1) OPTIONS preflight
+	reqOpt, _ := http.NewRequest(http.MethodOptions, origin.URL+"/article", nil)
+	resp, err := client.Do(reqOpt)
+	if err != nil {
+		t.Fatalf("OPTIONS failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// 2) HEAD check
+	reqHead, _ := http.NewRequest(http.MethodHead, origin.URL+"/article", nil)
+	resp, err = client.Do(reqHead)
+	if err != nil {
+		t.Fatalf("HEAD failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// 3) Static JS asset without Referer
+	reqJS, _ := http.NewRequest(http.MethodGet, origin.URL+"/app.js", nil)
+	reqJS.Header.Set("Accept", "*/*")
+	resp, err = client.Do(reqJS)
+	if err != nil {
+		t.Fatalf("GET /app.js failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// 4) Browser search autocomplete JSON
+	reqAuto, _ := http.NewRequest(http.MethodGet, origin.URL+"/complete/search?q=ocw", nil)
+	reqAuto.Header.Set("Accept", "application/json")
+	resp, err = client.Do(reqAuto)
+	if err != nil {
+		t.Fatalf("GET /complete/search failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// 5) 404 Not Found
+	resp, err = client.Get(origin.URL + "/missing")
+	if err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /missing failed: status=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 6) 204 No Content
+	resp, err = client.Get(origin.URL + "/ping")
+	if err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("GET /ping failed: status=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	if calls := llmCalls.Load(); calls != 0 {
+		t.Fatalf("expected 0 LLM calls across OPTIONS/HEAD/JS/autocomplete/404/204, got %d", calls)
+	}
+
+	// 7) Actual HTML page SHOULD invoke the LLM exactly once.
+	reqHTML, _ := http.NewRequest(http.MethodGet, origin.URL+"/article", nil)
+	reqHTML.Header.Set("Accept", "text/html")
+	resp, err = client.Do(reqHTML)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /article failed: err=%v", err)
+	}
+	_ = resp.Body.Close()
+	if calls := llmCalls.Load(); calls != 1 {
+		t.Fatalf("expected 1 LLM call for real HTML article, got %d", calls)
+	}
+}

@@ -346,23 +346,34 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if s.proxySrv != nil {
 		activeConns = s.proxySrv.ActiveConnections()
 	}
+	aiCfg := s.inspector.Config()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"viewer":             viewer,
 		"stats":              stats,
 		"feed_domains":       s.lists.FeedDomainCount(),
 		"ai_inspector":       s.inspector.Name(),
-		"ai_grade_level":     s.inspector.Config().GradeLevel,
+		"ai_grade_level":     aiCfg.GradeLevel,
 		"ebpf":               ebpfStats,
 		"active_connections": activeConns,
 		"live_counters": map[string]uint64{
-			"evaluations":      s.engine.Counters.Evaluations.Load(),
-			"blacklist_hit":    s.engine.Counters.BlacklistHit.Load(),
-			"whitelist_hit":    s.engine.Counters.WhitelistHit.Load(),
-			"l1_cache_hit":     s.engine.Counters.L1CacheHit.Load(),
-			"saved_ai_calls":   s.engine.Counters.SavedAICalls.Load(),
-			"domains_promoted": s.engine.Counters.DomainsPromoted.Load(),
-			"ai_allowed":       s.engine.Counters.AIAllowed.Load(),
-			"ai_blocked":       s.engine.Counters.AIBlocked.Load(),
+			"evaluations":        s.engine.Counters.Evaluations.Load(),
+			"blacklist_hit":      s.engine.Counters.BlacklistHit.Load(),
+			"whitelist_hit":      s.engine.Counters.WhitelistHit.Load(),
+			"l1_cache_hit":       s.engine.Counters.L1CacheHit.Load(),
+			"saved_ai_calls":     s.engine.Counters.SavedAICalls.Load(),
+			"pre_filter_saved":   s.engine.Counters.PreFilterSaved.Load(),
+			"content_hash_saved": s.engine.Counters.ContentHashSaved.Load(),
+			"subresource_saved":  s.engine.Counters.SubresourceSaved.Load(),
+			"budget_fallback":    s.engine.Counters.BudgetFallback.Load(),
+			"domains_promoted":   s.engine.Counters.DomainsPromoted.Load(),
+			"ai_allowed":         s.engine.Counters.AIAllowed.Load(),
+			"ai_blocked":         s.engine.Counters.AIBlocked.Load(),
+			"llm_calls":          s.engine.Counters.LLMCalls.Load(),
+			"prompt_tokens":      s.engine.Counters.PromptTokens.Load(),
+			"completion_tokens":  s.engine.Counters.CompletionTokens.Load(),
+			"cached_tokens":      s.engine.Counters.CachedTokens.Load(),
+			"daily_tokens_used":  uint64(max(0, s.engine.DailyTokensUsed())),
+			"daily_token_budget": uint64(max(0, aiCfg.DailyTokenBudget)),
 		},
 	})
 }
@@ -1110,9 +1121,10 @@ func (s *Server) handleGetAIConfig(w http.ResponseWriter, _ *http.Request) {
 	hasKey := cfg.APIKey != ""
 	cfg.APIKey = ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config":      cfg,
-		"has_api_key": hasKey,
-		"active_name": s.inspector.Name(),
+		"config":           cfg,
+		"local_pre_filter": cfg.LocalPreFilterEnabled(),
+		"has_api_key":      hasKey,
+		"active_name":      s.inspector.Name(),
 	})
 }
 
@@ -1120,12 +1132,17 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 	cur := s.inspector.Config()
 	prevProvider := strings.ToLower(strings.TrimSpace(cur.Provider))
 	var body struct {
-		Provider     string `json:"provider"`
-		Model        string `json:"model"`
-		Endpoint     string `json:"endpoint"`
-		APIKey       string `json:"api_key"`
-		GradeLevel   string `json:"grade_level"`
-		CustomPrompt string `json:"custom_prompt"`
+		Provider          string `json:"provider"`
+		Model             string `json:"model"`
+		Endpoint          string `json:"endpoint"`
+		APIKey            string `json:"api_key"`
+		GradeLevel        string `json:"grade_level"`
+		CustomPrompt      string `json:"custom_prompt"`
+		MaxContentChars   *int   `json:"max_content_chars"`
+		MaxOutputTokens   *int   `json:"max_output_tokens"`
+		LocalPreFilter    *bool  `json:"local_pre_filter"`
+		MaxCallsPerMinute *int   `json:"max_calls_per_minute"`
+		DailyTokenBudget  *int64 `json:"daily_token_budget"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
@@ -1165,12 +1182,28 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		cur.GradeLevel = strings.TrimSpace(body.GradeLevel)
 	}
 	cur.CustomPrompt = body.CustomPrompt
+	if body.MaxContentChars != nil && *body.MaxContentChars >= 400 && *body.MaxContentChars <= 20000 {
+		cur.MaxContentChars = *body.MaxContentChars
+	}
+	if body.MaxOutputTokens != nil && *body.MaxOutputTokens >= 64 && *body.MaxOutputTokens <= 1024 {
+		cur.MaxOutputTokens = *body.MaxOutputTokens
+	}
+	if body.LocalPreFilter != nil {
+		v := *body.LocalPreFilter
+		cur.LocalPreFilter = &v
+	}
+	if body.MaxCallsPerMinute != nil && *body.MaxCallsPerMinute >= 0 {
+		cur.MaxCallsPerMinute = *body.MaxCallsPerMinute
+	}
+	if body.DailyTokenBudget != nil && *body.DailyTokenBudget >= 0 {
+		cur.DailyTokenBudget = *body.DailyTokenBudget
+	}
 
 	if err := s.inspector.UpdateConfig(cur); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Persist AI configuration in SQLite so portal changes survive restarts.
+	// Persist AI configuration in database so portal changes survive restarts.
 	if raw, err := json.Marshal(cur); err == nil {
 		_ = s.store.SetSetting(r.Context(), "ai_config", string(raw))
 	}
@@ -1181,12 +1214,20 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		"provider", s.inspector.Name(),
 		"endpoint", cur.Endpoint,
 		"grade_level", cur.GradeLevel,
+		"max_content_chars", cur.MaxContentChars,
+		"local_pre_filter", cur.LocalPreFilterEnabled(),
+		"max_calls_per_minute", cur.MaxCallsPerMinute,
+		"daily_token_budget", cur.DailyTokenBudget,
 	)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"active_name": s.inspector.Name(),
-		"model":       cur.Model,
-		"grade_level": cur.GradeLevel,
-		"has_api_key": cur.APIKey != "",
+		"active_name":          s.inspector.Name(),
+		"model":                cur.Model,
+		"grade_level":          cur.GradeLevel,
+		"has_api_key":          cur.APIKey != "",
+		"max_content_chars":    cur.MaxContentChars,
+		"local_pre_filter":     cur.LocalPreFilterEnabled(),
+		"max_calls_per_minute": cur.MaxCallsPerMinute,
+		"daily_token_budget":   cur.DailyTokenBudget,
 	})
 }
 

@@ -489,13 +489,39 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 		return
 	}
 
-	// Smart subresource fast-path: non-blacklisted CSS/JS/img/font/media assets loaded
-	// by an already-allowed parent page stream directly without redundant AI calls.
+	// Non-content HTTP methods (HEAD, OPTIONS CORS preflights, TRACE) never contain
+	// readable page content and have already passed Stage 1 Blacklist.
+	if r.Method == http.MethodHead || r.Method == http.MethodOptions || r.Method == http.MethodTrace {
+		s.engine.Counters.SubresourceSaved.Add(1)
+		s.forwardDirect(w, r, scheme, hostHeader)
+		return
+	}
+
+	// Zero-buffer static asset fast-path: non-blacklisted CSS/JS/img/font/media/manifest
+	// assets stream directly without buffering or burning LLM tokens (even when Referer
+	// is stripped by Referrer-Policy: no-referrer).
 	if s.cfg.AllowSubresFromParent && isLikelySubresource(r) {
-		if ref := r.Header.Get("Referer"); ref != "" && s.engine.IsURLAllowedCached(r.Context(), ref) {
+		s.engine.Counters.SubresourceSaved.Add(1)
+		s.forwardDirect(w, r, scheme, hostHeader)
+		return
+	}
+
+	// Allowed-parent XHR/Fetch/Worker fast-path: background JSON/API/worker calls made
+	// by an already-allowed page on non-mixed domains skip redundant AI calls.
+	if s.cfg.AllowSubresFromParent && isBackgroundSubresourceFetch(r) && !s.engine.IsMixedContentDomain(domain) {
+		if s.hasAllowedParentContext(r) {
+			s.engine.Counters.SubresourceSaved.Add(1)
 			s.forwardDirect(w, r, scheme, hostHeader)
 			return
 		}
+	}
+
+	// Browser autocomplete, telemetry, and metadata endpoints (e.g. search suggest,
+	// favicon, robots.txt, 204 beacons) that do not render HTML pages skip AI calls.
+	if isBrowserNoiseRequest(r) {
+		s.engine.Counters.SubresourceSaved.Add(1)
+		s.forwardDirect(w, r, scheme, hostHeader)
+		return
 	}
 
 	// Stage 4: Fetch upstream response and inspect page content with the AI agent.
@@ -519,8 +545,14 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	}
 	defer resp.Body.Close()
 
-	// Pass redirects through so the browser navigates to the destination URL (which will be checked).
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
+	// Pass redirects and non-content/error statuses (204, 205, 304, 4xx, 5xx) directly
+	// without wasting LLM tokens on error pages or empty acknowledgements.
+	if (resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "") ||
+		resp.StatusCode == http.StatusNoContent ||
+		resp.StatusCode == http.StatusResetContent ||
+		resp.StatusCode == http.StatusNotModified ||
+		resp.StatusCode >= 400 {
+		s.engine.Counters.SubresourceSaved.Add(1)
 		s.copyResponseHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
@@ -548,9 +580,10 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 	}
 
 	// Never feed non-HTML binary assets (images, fonts, CSS, JS, audio/video streams)
-	// to a text AI classifier once they have already passed Stage 1 Blacklist.
+	// or empty/stub non-HTML responses to a text AI classifier once they passed Stage 1 Blacklist.
 	ct := resp.Header.Get("Content-Type")
-	if isStaticMediaContentType(ct) {
+	if isStaticMediaContentType(ct) || (len(inspectBody) == 0 && resp.StatusCode == http.StatusOK) {
+		s.engine.Counters.SubresourceSaved.Add(1)
 		s.copyResponseHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		if len(bufBytes) > 0 {
@@ -560,7 +593,7 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 		return
 	}
 
-	snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.aiCfg.MaxContentChars)
+	snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.engine.MaxContentChars())
 	res := s.engine.EvaluateWithAI(r.Context(), snap)
 	s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, fullURL, res, time.Since(start))
 
@@ -722,11 +755,18 @@ func (s *Server) handleAsyncBrowserInspection(
 			}
 			defer resp.Body.Close()
 
-			if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
+			if (resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "") ||
+				resp.StatusCode == http.StatusNoContent ||
+				resp.StatusCode == http.StatusResetContent ||
+				resp.StatusCode == http.StatusNotModified ||
+				resp.StatusCode >= 400 {
+				s.engine.Counters.SubresourceSaved.Add(1)
+				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 				return bgInspectOutcome{
 					status:  resp.StatusCode,
 					headers: resp.Header.Clone(),
-					res:     policy.Result{Action: policy.ActionAllow, Source: "redirect"},
+					body:    errBody,
+					res:     policy.Result{Action: policy.ActionAllow, Source: "passthrough_status"},
 				}
 			}
 
@@ -754,7 +794,8 @@ func (s *Server) handleAsyncBrowserInspection(
 			}
 
 			ct := resp.Header.Get("Content-Type")
-			if isStaticMediaContentType(ct) {
+			if isStaticMediaContentType(ct) || (len(inspectBody) == 0 && resp.StatusCode == http.StatusOK) {
+				s.engine.Counters.SubresourceSaved.Add(1)
 				return bgInspectOutcome{
 					res:       policy.Result{Action: policy.ActionAllow, Source: "static_asset", Category: "media"},
 					status:    resp.StatusCode,
@@ -763,7 +804,7 @@ func (s *Server) handleAsyncBrowserInspection(
 					truncated: truncated,
 				}
 			}
-			snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.aiCfg.MaxContentChars)
+			snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.engine.MaxContentChars())
 			res := s.engine.EvaluateWithAI(bgCtx, snap)
 			s.engine.RecordAuditForStudent(bgCtx, clientIP, studentID, studentEmail, method, domain, fullURL, res, time.Since(start))
 
@@ -803,7 +844,7 @@ func (s *Server) handleAsyncBrowserInspection(
 		}
 		s.copyResponseHeaders(w.Header(), out.headers)
 		w.Header().Del("Content-Length")
-		if out.res.Source != "redirect" {
+		if out.res.Source != "redirect" && out.res.Source != "passthrough_status" {
 			w.Header().Set("X-Moderator-Verdict", "allow")
 			w.Header().Set("X-Moderator-Category", out.res.Category)
 		}
@@ -904,9 +945,53 @@ func isLikelySubresource(r *http.Request) bool {
 	case "style", "script", "image", "font", "manifest", "audio", "video", "track":
 		return true
 	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(accept, "text/html") {
+		return false
+	}
 	ext := strings.ToLower(path.Ext(r.URL.Path))
 	switch ext {
-	case ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".map", ".mp4", ".webm", ".m4s", ".ts":
+	case ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".map", ".mp4", ".webm", ".m4s", ".m4a", ".mp3", ".ogg", ".ts", ".wasm":
+		return true
+	}
+	return false
+}
+
+func isBackgroundSubresourceFetch(r *http.Request) bool {
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(accept, "text/html") {
+		return false
+	}
+	switch strings.ToLower(r.Header.Get("Sec-Fetch-Dest")) {
+	case "empty", "worker", "sharedworker", "serviceworker", "report", "xslt":
+		return true
+	}
+	return false
+}
+
+func (s *Server) hasAllowedParentContext(r *http.Request) bool {
+	if ref := r.Header.Get("Referer"); ref != "" && s.engine.IsURLAllowedCached(r.Context(), ref) {
+		return true
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && origin != "null" && s.engine.IsURLAllowedCached(r.Context(), origin+"/") {
+		return true
+	}
+	return false
+}
+
+func isBrowserNoiseRequest(r *http.Request) bool {
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(accept, "text/html") {
+		return false
+	}
+	p := strings.ToLower(r.URL.Path)
+	switch p {
+	case "/favicon.ico", "/robots.txt", "/manifest.json", "/site.webmanifest", "/sitemap.xml",
+		"/generate_204", "/gen_204", "/success.txt", "/complete/search", "/api/v1/suggest",
+		"/csp-report", "/beacon", "/ping", "/.well-known/security.txt":
+		return true
+	}
+	if strings.HasSuffix(p, "/generate_204") || strings.HasSuffix(p, "/complete/search") || strings.HasSuffix(p, "/suggest") {
 		return true
 	}
 	return false
