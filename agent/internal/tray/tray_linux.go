@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -260,16 +261,36 @@ func (r *Runner) pollOnce(ctx context.Context) {
 	snap, err := r.client.Fetch(ctx)
 	if err != nil {
 		snap = statusipc.Snapshot{
-			State:  statusipc.StateInactive,
-			Detail: "Moderator service is not running",
+			State:       statusipc.StateInactive,
+			ConfigState: "Service Stopped",
+			Detail:      "Moderator background service is not running",
 		}
 	}
 	prev := r.current()
 	r.snap.Store(&snap)
 
-	if prev.State != snap.State || prev.Detail != snap.Detail || prev.TunnelIP != snap.TunnelIP || prev.StudentEmail != snap.StudentEmail {
+	if snapChanged(prev, snap) {
 		r.pushUpdate(snap)
 	}
+}
+
+func snapChanged(a, b statusipc.Snapshot) bool {
+	return a.State != b.State ||
+		a.ConfigState != b.ConfigState ||
+		a.Detail != b.Detail ||
+		a.TunnelIP != b.TunnelIP ||
+		a.TunnelIP6 != b.TunnelIP6 ||
+		a.DNSServer != b.DNSServer ||
+		a.DNSServer6 != b.DNSServer6 ||
+		a.Gateway != b.Gateway ||
+		a.StudentEmail != b.StudentEmail ||
+		a.RoutesManaged != b.RoutesManaged ||
+		a.CAInstalled != b.CAInstalled ||
+		a.HeartbeatOK != b.HeartbeatOK ||
+		a.LastError != b.LastError ||
+		!a.LastHandshake.Equal(b.LastHandshake) ||
+		(a.TxBytes/65536) != (b.TxBytes/65536) ||
+		(a.RxBytes/65536) != (b.RxBytes/65536)
 }
 
 func (r *Runner) pushUpdate(snap statusipc.Snapshot) {
@@ -297,14 +318,26 @@ func (r *Runner) current() statusipc.Snapshot {
 }
 
 func (r *Runner) buildToolTip(snap statusipc.Snapshot) sniToolTip {
-	desc := snap.Detail
+	var parts []string
+	if snap.ConfigState != "" {
+		parts = append(parts, snap.ConfigState)
+	}
+	if snap.Detail != "" {
+		parts = append(parts, snap.Detail)
+	}
 	if snap.StudentEmail != "" {
-		desc = fmt.Sprintf("%s • %s", snap.Detail, snap.StudentEmail)
+		parts = append(parts, snap.StudentEmail)
+	}
+	if snap.TunnelIP != "" {
+		parts = append(parts, snap.TunnelIP)
+	}
+	if snap.Gateway != "" {
+		parts = append(parts, "→ "+snap.Gateway)
 	}
 	return sniToolTip{
 		IconPixmap:  r.pixmaps[snap.State],
 		Title:       "Moderator — " + stateLabel(snap.State),
-		Description: desc,
+		Description: strings.Join(parts, " • "),
 	}
 }
 
@@ -342,68 +375,177 @@ type dbusMenuObject struct {
 	runner *Runner
 }
 
+const openPortalItemID int32 = 99
+
 func (m *dbusMenuObject) buildItems() []dbusMenuItem {
-	snap := m.runner.current()
-	items := []dbusMenuItem{
-		{
-			ID: 1,
+	return buildMenuItems(m.runner.current())
+}
+
+func buildMenuItems(snap statusipc.Snapshot) []dbusMenuItem {
+	var items []dbusMenuItem
+	nextID := int32(1)
+	addInfo := func(label string) {
+		items = append(items, dbusMenuItem{
+			ID: nextID,
 			Properties: map[string]dbus.Variant{
-				"label":   dbus.MakeVariant("Moderator: " + stateLabel(snap.State)),
+				"label":   dbus.MakeVariant(label),
 				"enabled": dbus.MakeVariant(false),
 				"visible": dbus.MakeVariant(true),
 			},
-		},
+		})
+		nextID++
 	}
+	addSep := func() {
+		items = append(items, dbusMenuItem{
+			ID: nextID,
+			Properties: map[string]dbus.Variant{
+				"type":    dbus.MakeVariant("separator"),
+				"visible": dbus.MakeVariant(true),
+			},
+		})
+		nextID++
+	}
+
+	// Primary live status header
+	addInfo("Status: " + stateLabel(snap.State))
 	if snap.Detail != "" {
-		items = append(items, dbusMenuItem{
-			ID: 2,
-			Properties: map[string]dbus.Variant{
-				"label":   dbus.MakeVariant(snap.Detail),
-				"enabled": dbus.MakeVariant(false),
-				"visible": dbus.MakeVariant(true),
-			},
-		})
+		addInfo(snap.Detail)
 	}
+	if snap.LastError != "" {
+		addInfo("Last Error: " + snap.LastError)
+	}
+
+	// Active Configuration section
+	addSep()
+	cfgState := snap.ConfigState
+	if cfgState == "" {
+		if snap.TunnelIP != "" && snap.Gateway != "" {
+			cfgState = "Enrolled"
+		} else {
+			cfgState = "Not Enrolled"
+		}
+	}
+	addInfo("Config: " + cfgState)
 	if snap.StudentEmail != "" {
-		items = append(items, dbusMenuItem{
-			ID: 3,
-			Properties: map[string]dbus.Variant{
-				"label":   dbus.MakeVariant("Student: " + snap.StudentEmail),
-				"enabled": dbus.MakeVariant(false),
-				"visible": dbus.MakeVariant(true),
-			},
-		})
+		stu := snap.StudentEmail
+		if snap.StudentName != "" {
+			stu = fmt.Sprintf("%s (%s)", snap.StudentName, snap.StudentEmail)
+		}
+		addInfo("Student: " + stu)
+	}
+	if snap.InterfaceName != "" {
+		stack := "IPv4"
+		if snap.TunnelIP6 != "" {
+			stack = "Dual-Stack IPv4+IPv6"
+		}
+		if snap.MTU > 0 {
+			addInfo(fmt.Sprintf("Interface: %s (MTU %d, %s)", snap.InterfaceName, snap.MTU, stack))
+		} else {
+			addInfo(fmt.Sprintf("Interface: %s (%s)", snap.InterfaceName, stack))
+		}
 	}
 	if snap.TunnelIP != "" {
+		addInfo("Tunnel IPv4: " + snap.TunnelIP)
+	}
+	if snap.TunnelIP6 != "" {
+		addInfo("Tunnel IPv6: " + snap.TunnelIP6)
+	}
+	if snap.DNSServer != "" || snap.DNSServer6 != "" {
+		var dnsParts []string
+		if snap.DNSServer != "" {
+			dnsParts = append(dnsParts, snap.DNSServer)
+		}
+		if snap.DNSServer6 != "" {
+			dnsParts = append(dnsParts, snap.DNSServer6)
+		}
+		addInfo("DNS Filter: " + strings.Join(dnsParts, ", "))
+	}
+	if snap.Gateway != "" {
+		addInfo("Gateway: " + snap.Gateway)
+	}
+	if snap.InterfaceName != "" {
+		routeMode := "Manual"
+		if snap.RoutesManaged {
+			if snap.TunnelIP6 != "" {
+				routeMode = "Managed (0.0.0.0/1, ::/1)"
+			} else {
+				routeMode = "Managed (0.0.0.0/1)"
+			}
+		}
+		addInfo("Routes: " + routeMode)
+	}
+	caStatus := "Not Installed"
+	if snap.CAInstalled {
+		caStatus = "Installed & Trusted"
+	}
+	addInfo("School Root CA: " + caStatus)
+	if snap.ConfigPath != "" {
+		addInfo("Config File: " + snap.ConfigPath)
+	}
+
+	// Live Tunnel Telemetry section
+	if snap.TunnelIP != "" || !snap.LastHandshake.IsZero() || snap.TxBytes > 0 || snap.RxBytes > 0 {
+		addSep()
+		if !snap.LastHandshake.IsZero() {
+			addInfo("Handshake: " + formatAge(time.Since(snap.LastHandshake)) + " ago")
+		} else {
+			addInfo("Handshake: Waiting for gateway…")
+		}
+		addInfo(fmt.Sprintf("Traffic: ↑ %s   ↓ %s", formatBytes(snap.TxBytes), formatBytes(snap.RxBytes)))
+		if !snap.LastHeartbeat.IsZero() {
+			hb := "Healthy (" + formatAge(time.Since(snap.LastHeartbeat)) + " ago)"
+			if !snap.HeartbeatOK {
+				hb = "Unreachable"
+			}
+			addInfo("Portal Sync: " + hb)
+		}
+	}
+
+	// Interactive Portal action
+	if snap.PortalURL != "" {
+		addSep()
 		items = append(items, dbusMenuItem{
-			ID: 4,
+			ID: openPortalItemID,
 			Properties: map[string]dbus.Variant{
-				"label":   dbus.MakeVariant("Tunnel: " + snap.TunnelIP + " (" + snap.InterfaceName + ")"),
-				"enabled": dbus.MakeVariant(false),
+				"label":   dbus.MakeVariant("Open School Portal (" + snap.PortalURL + ")"),
+				"enabled": dbus.MakeVariant(true),
 				"visible": dbus.MakeVariant(true),
 			},
 		})
 	}
-	if snap.PortalURL != "" {
-		items = append(items,
-			dbusMenuItem{
-				ID: 5,
-				Properties: map[string]dbus.Variant{
-					"type":    dbus.MakeVariant("separator"),
-					"visible": dbus.MakeVariant(true),
-				},
-			},
-			dbusMenuItem{
-				ID: 6,
-				Properties: map[string]dbus.Variant{
-					"label":   dbus.MakeVariant("Open School Portal"),
-					"enabled": dbus.MakeVariant(true),
-					"visible": dbus.MakeVariant(true),
-				},
-			},
-		)
-	}
 	return items
+}
+
+func formatBytes(b uint64) string {
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+	)
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.2f GB", float64(b)/gb)
+	case b >= mb:
+		return fmt.Sprintf("%.1f MB", float64(b)/mb)
+	case b >= kb:
+		return fmt.Sprintf("%.1f KB", float64(b)/kb)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm%ds", int(d.Minutes()), int(d.Seconds())%60)
+	default:
+		return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
+	}
 }
 
 func (m *dbusMenuObject) GetLayout(parentID int32, recursionDepth int32, propertyNames []string) (uint32, dbusMenuItem, *dbus.Error) {
@@ -458,7 +600,7 @@ func (m *dbusMenuObject) AboutToShow(id int32) (bool, *dbus.Error) {
 }
 
 func (m *dbusMenuObject) Event(id int32, eventID string, data dbus.Variant, timestamp uint32) *dbus.Error {
-	if id == 6 && eventID == "clicked" {
+	if id == openPortalItemID && eventID == "clicked" {
 		if url := m.runner.current().PortalURL; url != "" {
 			_ = exec.Command("xdg-open", url).Start()
 		}

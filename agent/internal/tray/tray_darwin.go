@@ -41,8 +41,20 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 			if snap.State != lastState {
 				lastState = snap.State
-				r.logger.Info("Moderator status changed", "state", snap.State, "detail", snap.Detail)
-				_ = exec.Command("osascript", "-e", `display notification "`+snap.Detail+`" with title "Moderator"`).Run()
+				r.logger.Info("Moderator status changed",
+					"state", snap.State,
+					"config_state", snap.ConfigState,
+					"tunnel_ip", snap.TunnelIP,
+					"tunnel_ip6", snap.TunnelIP6,
+					"dns", snap.DNSServer,
+					"gateway", snap.Gateway,
+					"detail", snap.Detail,
+				)
+				msg := snap.Detail
+				if snap.ConfigState != "" {
+					msg = snap.ConfigState + " — " + snap.Detail
+				}
+				_ = exec.Command("osascript", "-e", `display notification "`+msg+`" with title "Moderator"`).Run()
 			}
 		}
 	}

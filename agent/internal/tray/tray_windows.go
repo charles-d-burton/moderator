@@ -73,7 +73,14 @@ func (r *Runner) Run(ctx context.Context) error {
 			if err != nil {
 				setTip(&nid, "Moderator — Inactive (service not running)")
 			} else {
-				setTip(&nid, fmt.Sprintf("Moderator — %s (%s)", snap.State, snap.Detail))
+				tip := fmt.Sprintf("Moderator — %s | %s", snap.State, snap.ConfigState)
+				if snap.TunnelIP != "" {
+					tip += " | " + snap.TunnelIP
+				}
+				if snap.Gateway != "" {
+					tip += " -> " + snap.Gateway
+				}
+				setTip(&nid, tip)
 			}
 			_, _, _ = shellNotify.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 		}

@@ -24,18 +24,31 @@ const (
 // Snapshot is the read-only status payload shared from privileged moderator-agentd
 // to the unprivileged desktop tray app (moderator-tray).
 type Snapshot struct {
-	State          State     `json:"state"`
-	Detail         string    `json:"detail"`
-	StudentEmail   string    `json:"student_email"`
-	InterfaceName  string    `json:"interface_name"`
-	TunnelIP       string    `json:"tunnel_ip"`
-	Gateway        string    `json:"gateway"`
-	PortalURL      string    `json:"portal_url"`
-	LastHandshake  time.Time `json:"last_handshake,omitempty"`
-	TxBytes        uint64    `json:"tx_bytes"`
-	RxBytes        uint64    `json:"rx_bytes"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	AgentVersion   string    `json:"agent_version"`
+	State         State     `json:"state"`
+	ConfigState   string    `json:"config_state"`
+	ConfigPath    string    `json:"config_path,omitempty"`
+	Detail        string    `json:"detail"`
+	StudentEmail  string    `json:"student_email"`
+	StudentName   string    `json:"student_name,omitempty"`
+	DeviceName    string    `json:"device_name,omitempty"`
+	InterfaceName string    `json:"interface_name"`
+	TunnelIP      string    `json:"tunnel_ip"`
+	TunnelIP6     string    `json:"tunnel_ip6,omitempty"`
+	DNSServer     string    `json:"dns_server,omitempty"`
+	DNSServer6    string    `json:"dns_server6,omitempty"`
+	Gateway       string    `json:"gateway"`
+	PortalURL     string    `json:"portal_url"`
+	RoutesManaged bool      `json:"routes_managed"`
+	CAInstalled   bool      `json:"ca_installed"`
+	MTU           int       `json:"mtu,omitempty"`
+	LastHandshake time.Time `json:"last_handshake,omitempty"`
+	TxBytes       uint64    `json:"tx_bytes"`
+	RxBytes       uint64    `json:"rx_bytes"`
+	HeartbeatOK   bool      `json:"heartbeat_ok"`
+	LastHeartbeat time.Time `json:"last_heartbeat,omitempty"`
+	LastError     string    `json:"last_error,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	AgentVersion  string    `json:"agent_version"`
 }
 
 // Server serves read-only JSON status snapshots over a Unix domain socket and/or
