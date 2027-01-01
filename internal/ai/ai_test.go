@@ -224,14 +224,21 @@ func TestTokenOptimizationExtractorAndProviders(t *testing.T) {
 		t.Errorf("unexpected Anthropic token usage: %+v", decA.Usage)
 	}
 
-	// Verify LocalPreFilter handles obvious .edu and explicit casino while escalating ambiguous .com.
+	// Verify LocalPreFilter handles obvious .edu, reputable news (cnn.com), and explicit casino while escalating ambiguous .com.
 	if d, ok := LocalPreFilter(PageSnapshot{Domain: "ocw.mit.edu", Title: "Linear Algebra"}, false); !ok || !d.Allow || d.Scope != "domain" {
 		t.Errorf("expected LocalPreFilter to allow .edu domain, got ok=%v dec=%+v", ok, d)
+	}
+	if d, ok := LocalPreFilter(PageSnapshot{Domain: "www.cnn.com", Title: "CNN Breaking News"}, false); !ok || !d.Allow || d.Category != "news" {
+		t.Errorf("expected LocalPreFilter to allow cnn.com as news, got ok=%v dec=%+v", ok, d)
 	}
 	if d, ok := LocalPreFilter(PageSnapshot{Domain: "bet.example", TextExcerpt: "Play online casino and slot machine"}, false); !ok || d.Allow {
 		t.Errorf("expected LocalPreFilter to fast-block explicit casino, got ok=%v dec=%+v", ok, d)
 	}
 	if _, ok := LocalPreFilter(PageSnapshot{Domain: "randomblog.com", Title: "Daily Post", TextExcerpt: "Just some general commentary."}, false); ok {
 		t.Errorf("expected LocalPreFilter to escalate ambiguous .com page to LLM")
+	}
+	h := NewHeuristicInspector(config.AIConfig{Provider: "heuristic"})
+	if d, err := h.Inspect(context.Background(), PageSnapshot{Domain: "www.cnn.com", URL: "https://www.cnn.com/", Title: "CNN"}); err != nil || !d.Allow || d.Category != "news" {
+		t.Errorf("expected HeuristicInspector to allow cnn.com as news, got dec=%+v err=%v", d, err)
 	}
 }

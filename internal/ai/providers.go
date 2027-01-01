@@ -550,9 +550,37 @@ func LocalPreFilter(page PageSnapshot, mixedDomain bool) (Decision, bool) {
 				SuggestedTTLSeconds: 86400 * 14,
 			}, true
 		}
+		if isKnownReputableNewsDomain(dom) {
+			return Decision{
+				Allow:               true,
+				Category:            "news",
+				Confidence:          0.93,
+				Reason:              "Local pre-filter fast-allowed reputable journalism/news source with no unsafe signals (0 LLM tokens).",
+				Scope:               "domain",
+				SuggestedTTLSeconds: 86400 * 7,
+			}, true
+		}
 	}
 
 	return Decision{}, false
+}
+
+func isKnownReputableNewsDomain(dom string) bool {
+	dom = strings.TrimPrefix(strings.ToLower(dom), "www.")
+	newsRoots := []string{
+		"cnn.com", "bbc.com", "bbc.co.uk", "npr.org", "apnews.com", "reuters.com",
+		"pbs.org", "nytimes.com", "washingtonpost.com", "theguardian.com",
+		"abcnews.go.com", "cbsnews.com", "nbcnews.com", "usatoday.com", "wsj.com",
+		"economist.com", "time.com", "theatlantic.com", "politico.com", "axios.com",
+		"scientificamerican.com", "nationalgeographic.com", "smithsonianmag.com",
+		"sciencedaily.com", "nature.com", "science.org", "livescience.com", "space.com",
+	}
+	for _, root := range newsRoots {
+		if dom == root || strings.HasSuffix(dom, "."+root) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -606,14 +634,26 @@ func (h *HeuristicInspector) Inspect(_ context.Context, page PageSnapshot) (Deci
 		}
 	}
 
-	if strings.HasSuffix(page.Domain, ".edu") || strings.HasSuffix(page.Domain, ".gov") {
+	if strings.HasSuffix(page.Domain, ".edu") || strings.HasSuffix(page.Domain, ".gov") ||
+		strings.HasSuffix(page.Domain, ".mil") || strings.HasSuffix(page.Domain, ".ac.uk") {
 		return Decision{
 			Allow:               true,
 			Category:            "academic",
 			Confidence:          0.92,
 			Reason:              "Page is hosted on an academic or government domain with no unsafe signals detected.",
-			Scope:               "page",
-			SuggestedTTLSeconds: 86400,
+			Scope:               "domain",
+			SuggestedTTLSeconds: 86400 * 7,
+		}, nil
+	}
+
+	if isKnownReputableNewsDomain(page.Domain) {
+		return Decision{
+			Allow:               true,
+			Category:            "news",
+			Confidence:          0.92,
+			Reason:              "Page is hosted on a recognized news and journalism source with no unsafe signals detected.",
+			Scope:               "domain",
+			SuggestedTTLSeconds: 86400 * 7,
 		}, nil
 	}
 
@@ -621,9 +661,9 @@ func (h *HeuristicInspector) Inspect(_ context.Context, page PageSnapshot) (Deci
 		category string
 		terms    []string
 	}{
-		{"academic", []string{"abstract", "doi:", "journal", "peer-reviewed", "university", "curriculum", "syllabus", "theorem", "biology", "chemistry", "physics", "history", "literature", "research paper", "citation"}},
-		{"news", []string{"breaking news", "associated press", "reuters", "journalism", "editorial", "correspondent", "newsroom", "world news", "science news"}},
-		{"code", []string{"documentation", "api reference", "source code", "tutorial", "algorithm", "programming", "golang", "python", "javascript", "github", "stack overflow"}},
+		{"academic", []string{"abstract", "doi:", "journal", "peer-reviewed", "university", "curriculum", "syllabus", "theorem", "biology", "chemistry", "physics", "history", "literature", "research paper", "citation", "opencourseware", "encyclopedia"}},
+		{"news", []string{"breaking news", "latest news", "live updates", "headlines", "associated press", "reuters", "journalism", "editorial", "correspondent", "newsroom", "world news", "science news", "u.s. news", "politics", "economy", "climate", "cnn", "bbc news", "npr"}},
+		{"code", []string{"documentation", "api reference", "source code", "tutorial", "algorithm", "programming", "golang", "python", "javascript", "github", "stack overflow", "developer docs"}},
 		{"educational_video", []string{"lecture", "documentary", "khan academy", "crash course", "lesson", "explained", "educational video"}},
 	}
 

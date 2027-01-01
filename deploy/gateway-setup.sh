@@ -72,12 +72,18 @@ echo "[0/4] Detected gateway mode: ${NIC_MODE}"
 echo "[1/4] Enabling Linux IPv4 + IPv6 forwarding, disabling rp_filter and ICMP redirects on ${LAN_IFACE}..."
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
-# Disable IPv4 reverse-path filtering on all/default/lo/LAN_IFACE — critical for IPv4 TPROXY
-# when TC eBPF sets fwmark=1 (otherwise fib_validate_source drops IPv4 SYNs as martian sources!).
+# Disable IPv4 reverse-path filtering and enable accept_local on LAN_IFACE —
+# CRITICAL for IPv4 TPROXY when TC eBPF sets fwmark=1 AND Tailscale/WireGuard
+# sets net.ipv4.conf.all.src_valid_mark=1! Without accept_local=1 (or LAN subnet
+# in table 100), Linux fib_validate_source looks up saddr with mark=1, hits
+# table 100's `local 0.0.0.0/0 dev lo`, and silently drops every IPv4 SYN as a
+# martian source BEFORE the INPUT hook (even when rp_filter=0!).
 sysctl -w "net.ipv4.conf.${LAN_IFACE}.rp_filter=0" >/dev/null
 sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
 sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
 sysctl -w net.ipv4.conf.lo.rp_filter=0 >/dev/null
+sysctl -w "net.ipv4.conf.${LAN_IFACE}.accept_local=1" >/dev/null
+sysctl -w net.ipv4.conf.all.accept_local=1 >/dev/null
 # Critical for single-NIC (LAN_IFACE == WAN_IFACE): prevent Linux from telling
 # student devices to bypass Moderator via ICMP Redirects.
 sysctl -w net.ipv4.conf.all.send_redirects=0 >/dev/null
@@ -88,6 +94,12 @@ echo "[2/4] Configuring dual-stack (IPv4 + IPv6) policy routing for eBPF fwmark=
 # Use pref 100 so Moderator's TPROXY policy route always takes priority over Tailscale (5210..5270) and main.
 while ip -4 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null; do :; done
 ip -4 rule add pref 100 fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}"
+ip -4 route flush table "${ROUTE_TABLE}" 2>/dev/null || true
+# Keep LAN_IFACE connected subnets as unicast in table 100 so fib_validate_source
+# always validates client source IPs cleanly on LAN_IFACE.
+ip -4 route show dev "${LAN_IFACE}" scope link 2>/dev/null | awk '{print $1}' | while read -r subnet; do
+  [[ -n "${subnet}" ]] && ip -4 route replace "${subnet}" dev "${LAN_IFACE}" table "${ROUTE_TABLE}"
+done
 ip -4 route replace local 0.0.0.0/0 dev lo table "${ROUTE_TABLE}"
 
 while ip -6 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null; do :; done

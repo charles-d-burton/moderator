@@ -395,10 +395,12 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		statsMap:     coll.Maps["stats_map"],
 	})
 	c.flags.Or(flagActive)
-	// Ensure IPv4 reverse-path filtering is disabled on the attached interface so
-	// Linux fib_validate_source never drops TPROXY fwmark-routed IPv4 SYN packets
-	// as martian sources (especially when wg0 is recreated after gateway-setup.sh).
-	disableRPFilter(ifaceName, c.logger)
+	// Configure IPv4 TPROXY kernel sysctls automatically on Linux:
+	//   - rp_filter=0 on all/default/lo/<iface>
+	//   - accept_local=1 on <iface> and all (CRITICAL on hosts with Tailscale or
+	//     WireGuard where src_valid_mark=1 causes fib_validate_source to treat
+	//     fwmark-routed IPv4 SYNs as martian sources even when rp_filter=0!).
+	configureLinuxTPROXYSysctls(ifaceName, c.logger)
 
 	f := c.flags.Load()
 	c.logger.Info("eBPF fast-path attached",
@@ -412,17 +414,24 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 	return nil
 }
 
-func disableRPFilter(ifaceName string, logger *slog.Logger) {
+func configureLinuxTPROXYSysctls(ifaceName string, logger *slog.Logger) {
 	for _, dev := range []string{"all", "default", "lo", ifaceName} {
-		p := "/proc/sys/net/ipv4/conf/" + dev + "/rp_filter"
-		cur, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		if strings.TrimSpace(string(cur)) != "0" {
-			if err := os.WriteFile(p, []byte("0\n"), 0o644); err == nil {
-				logger.Info("disabled IPv4 rp_filter for TPROXY compatibility", "interface", dev, "previous", strings.TrimSpace(string(cur)))
-			}
+		setSysctlIfDifferent("/proc/sys/net/ipv4/conf/"+dev+"/rp_filter", "0", "rp_filter", dev, logger)
+	}
+	for _, dev := range []string{"all", ifaceName} {
+		setSysctlIfDifferent("/proc/sys/net/ipv4/conf/"+dev+"/accept_local", "1", "accept_local", dev, logger)
+	}
+}
+
+func setSysctlIfDifferent(path, want, name, dev string, logger *slog.Logger) {
+	cur, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	prev := strings.TrimSpace(string(cur))
+	if prev != want {
+		if err := os.WriteFile(path, []byte(want+"\n"), 0o644); err == nil {
+			logger.Info("configured IPv4 sysctl for TPROXY compatibility", "sysctl", name, "interface", dev, "previous", prev, "value", want)
 		}
 	}
 }
