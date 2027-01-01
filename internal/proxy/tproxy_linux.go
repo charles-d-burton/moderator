@@ -15,19 +15,19 @@ import (
 
 const (
 	ipTransparent   = 19 // Linux SOL_IP IP_TRANSPARENT
+	ipv6V6Only      = 26 // Linux SOL_IPV6 IPV6_V6ONLY
 	ipv6Transparent = 75 // Linux SOL_IPV6 IPV6_TRANSPARENT
 )
 
-func listenTransparent(ctx context.Context, addr string) (net.Listener, error) {
+// listenTransparentV4 binds an explicit AF_INET IP_TRANSPARENT listener.
+// Linux nftables `tproxy ip to :port` requires an AF_INET socket (it will NOT
+// match a dual-stack AF_INET6 [::]:port socket).
+func listenTransparentV4(ctx context.Context, addr string) (net.Listener, error) {
 	lc := net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {
 			var sockErr error
 			err := c.Control(func(fd uintptr) {
-				v4Err := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1)
-				v6Err := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6Transparent, 1)
-				if v4Err != nil && v6Err != nil {
-					sockErr = v4Err
-				}
+				sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1)
 			})
 			if err != nil {
 				return err
@@ -35,33 +35,61 @@ func listenTransparent(ctx context.Context, addr string) (net.Listener, error) {
 			return sockErr
 		},
 	}
-	// Listen on dual-stack "tcp" (IPv4 + IPv6) so both IPv4 and IPv6 TPROXY flows work.
-	return lc.Listen(ctx, "tcp", addr)
+	return lc.Listen(ctx, "tcp4", addr)
 }
 
-// startTransparentHTTP accepts Linux TPROXY connections redirected from port 80
-// by Moderator's TC eBPF program (`skb->mark = proxy_mark`).
+// listenTransparentV6 binds an explicit AF_INET6 IPV6_V6ONLY + IPV6_TRANSPARENT
+// listener for Linux nftables `tproxy ip6 to :port`.
+func listenTransparentV6(ctx context.Context, addr string) (net.Listener, error) {
+	lc := net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(fd uintptr) {
+				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6V6Only, 1); e != nil {
+					sockErr = e
+					return
+				}
+				sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6Transparent, 1)
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	return lc.Listen(ctx, "tcp6", addr)
+}
+
+// startTransparentHTTP binds dedicated IPv4 and IPv6 Linux TPROXY sockets
+// redirected from port 80 by Moderator's TC eBPF program (`skb->mark = proxy_mark`).
 func (s *Server) startTransparentHTTP(ctx context.Context, addr string) error {
-	ln, err := listenTransparent(ctx, addr)
+	ln4, err := listenTransparentV4(ctx, addr)
 	if err != nil {
 		return err
 	}
-	s.tproxyHTTP = ln
-	s.logger.Info("transparent TPROXY HTTP listener active", "addr", ln.Addr().String())
+	s.tproxyHTTP = ln4
+	s.logger.Info("transparent TPROXY HTTP IPv4 listener active", "addr", ln4.Addr().String())
+	go s.acceptTransparentLoop(ctx, ln4, s.handleTransparentHTTPConn)
 
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
-					return
-				}
-				continue
-			}
-			go s.handleTransparentHTTPConn(conn)
-		}
-	}()
+	if ln6, err6 := listenTransparentV6(ctx, addr); err6 == nil {
+		s.tproxyHTTP6 = ln6
+		s.logger.Info("transparent TPROXY HTTP IPv6 listener active", "addr", ln6.Addr().String())
+		go s.acceptTransparentLoop(ctx, ln6, s.handleTransparentHTTPConn)
+	}
 	return nil
+}
+
+func (s *Server) acceptTransparentLoop(ctx context.Context, ln net.Listener, handler func(net.Conn)) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		go handler(conn)
+	}
 }
 
 func (s *Server) handleTransparentHTTPConn(conn net.Conn) {
@@ -89,29 +117,24 @@ func (s *Server) handleTransparentHTTPConn(conn net.Conn) {
 	_ = srv.Serve(newOneShotListener(conn))
 }
 
-// startTransparentHTTPS accepts Linux TPROXY connections redirected from port 443
-// by Moderator's TC eBPF program, peeks the TLS 1.3 ClientHello SNI, checks
-// Blacklist/Bypass, verifies the far-end cert, and runs streaming TLS 1.3 MITM.
+// startTransparentHTTPS binds dedicated IPv4 and IPv6 Linux TPROXY sockets
+// redirected from port 443 by Moderator's TC eBPF program, peeks the TLS 1.3
+// ClientHello SNI, checks Blacklist/Bypass/Whitelist passthrough, verifies the
+// far-end cert, and runs streaming TLS 1.3 MITM only when page inspection is needed.
 func (s *Server) startTransparentHTTPS(ctx context.Context, addr string) error {
-	ln, err := listenTransparent(ctx, addr)
+	ln4, err := listenTransparentV4(ctx, addr)
 	if err != nil {
 		return err
 	}
-	s.tproxyHTTPS = ln
-	s.logger.Info("transparent TPROXY HTTPS listener active", "addr", ln.Addr().String())
+	s.tproxyHTTPS = ln4
+	s.logger.Info("transparent TPROXY HTTPS IPv4 listener active", "addr", ln4.Addr().String())
+	go s.acceptTransparentLoop(ctx, ln4, s.handleTransparentHTTPSConn)
 
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
-					return
-				}
-				continue
-			}
-			go s.handleTransparentHTTPSConn(conn)
-		}
-	}()
+	if ln6, err6 := listenTransparentV6(ctx, addr); err6 == nil {
+		s.tproxyHTTPS6 = ln6
+		s.logger.Info("transparent TPROXY HTTPS IPv6 listener active", "addr", ln6.Addr().String())
+		go s.acceptTransparentLoop(ctx, ln6, s.handleTransparentHTTPSConn)
+	}
 	return nil
 }
 
@@ -159,6 +182,9 @@ func (s *Server) handleTransparentHTTPSConn(conn net.Conn) {
 
 	// If not TLS or configured for TLS bypass, splice raw TCP tunnel to original destination.
 	if err != nil || s.lists.CheckBypass(domain) {
+		if err != nil {
+			s.logger.Debug("non-TLS or unreadable ClientHello on TPROXY 443; splicing raw tunnel", "orig_dst", origDst, "err", err)
+		}
 		s.tunnelRaw(replayConn, targetAddr)
 		return
 	}

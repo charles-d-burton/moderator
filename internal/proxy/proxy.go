@@ -30,12 +30,13 @@ import (
 type StudentResolver func(clientIP string, r *http.Request) (int64, string)
 
 type bgInspectOutcome struct {
-	res      policy.Result
-	redirect *http.Response // non-nil if upstream returned 3xx redirect
-	status   int
-	headers  http.Header
-	body     []byte
-	err      error
+	res       policy.Result
+	redirect  *http.Response // non-nil if upstream returned 3xx redirect
+	status    int
+	headers   http.Header
+	body      []byte
+	truncated bool
+	err       error
 }
 
 type bgInspectReq struct {
@@ -65,11 +66,15 @@ type Server struct {
 	studentResolver atomic.Pointer[StudentResolver]
 	bgInspectCh     chan bgInspectReq
 
-	explicitSrv *http.Server
-	tproxyHTTP  net.Listener
-	tproxyHTTPS net.Listener
-	tproxyQUIC  net.PacketConn
-	quicSrv     io.Closer
+	explicitSrv  *http.Server
+	tproxyHTTP   net.Listener
+	tproxyHTTP6  net.Listener
+	tproxyHTTPS  net.Listener
+	tproxyHTTPS6 net.Listener
+	tproxyQUIC   net.PacketConn
+	tproxyQUIC6  net.PacketConn
+	quicSrv      io.Closer
+	quicSrv6     io.Closer
 }
 
 func NewServer(
@@ -229,14 +234,26 @@ func (s *Server) Close() error {
 	if s.tproxyHTTP != nil {
 		errs = append(errs, s.tproxyHTTP.Close())
 	}
+	if s.tproxyHTTP6 != nil {
+		errs = append(errs, s.tproxyHTTP6.Close())
+	}
 	if s.tproxyHTTPS != nil {
 		errs = append(errs, s.tproxyHTTPS.Close())
+	}
+	if s.tproxyHTTPS6 != nil {
+		errs = append(errs, s.tproxyHTTPS6.Close())
 	}
 	if s.quicSrv != nil {
 		errs = append(errs, s.quicSrv.Close())
 	}
+	if s.quicSrv6 != nil {
+		errs = append(errs, s.quicSrv6.Close())
+	}
 	if s.tproxyQUIC != nil {
 		errs = append(errs, s.tproxyQUIC.Close())
+	}
+	if s.tproxyQUIC6 != nil {
+		errs = append(errs, s.tproxyQUIC6.Close())
 	}
 	return errors.Join(errs...)
 }
@@ -703,9 +720,13 @@ func (s *Server) handleAsyncBrowserInspection(
 			if maxInspect <= 0 {
 				maxInspect = 512 * 1024
 			}
-			bufBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInspect))
+			bufBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInspect+1))
 			if readErr != nil && !errors.Is(readErr, io.EOF) {
 				return bgInspectOutcome{err: readErr}
+			}
+			truncated := int64(len(bufBytes)) > maxInspect
+			if truncated {
+				bufBytes = bufBytes[:maxInspect]
 			}
 
 			inspectBody := bufBytes
@@ -724,10 +745,11 @@ func (s *Server) handleAsyncBrowserInspection(
 			s.engine.RecordAuditForStudent(bgCtx, clientIP, studentID, studentEmail, method, domain, fullURL, res, time.Since(start))
 
 			return bgInspectOutcome{
-				res:     res,
-				status:  resp.StatusCode,
-				headers: resp.Header.Clone(),
-				body:    bufBytes,
+				res:       res,
+				status:    resp.StatusCode,
+				headers:   resp.Header.Clone(),
+				body:      bufBytes,
+				truncated: truncated,
 			}
 		},
 		respCh: respCh,
@@ -750,7 +772,13 @@ func (s *Server) handleAsyncBrowserInspection(
 			s.writeBlockResponse(w, fullURL, domain, out.res)
 			return
 		}
+		if out.truncated {
+			// Full response exceeded inspection buffer; stream the complete page directly now that it's approved.
+			s.forwardDirect(w, r, scheme, hostHeader)
+			return
+		}
 		s.copyResponseHeaders(w.Header(), out.headers)
+		w.Header().Del("Content-Length")
 		if out.res.Source != "redirect" {
 			w.Header().Set("X-Moderator-Verdict", "allow")
 			w.Header().Set("X-Moderator-Category", out.res.Category)

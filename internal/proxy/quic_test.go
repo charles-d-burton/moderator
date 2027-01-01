@@ -155,12 +155,13 @@ func TestEndToEndQUICHTTP3MITMPageLevelAllowance(t *testing.T) {
 	}
 }
 
-func TestBuildIPv6PktInfoOOB(t *testing.T) {
-	ip := net.ParseIP("2606:4700:4700::1111").To16()
-	var raw [16]byte
-	copy(raw[:], ip)
-	oob := buildIPv6PktInfoOOB(raw)
-	if len(oob) < 20 {
-		t.Fatalf("expected valid IPV6_PKTINFO control message, got %d bytes", len(oob))
+func TestOrigDstKeyFormatting(t *testing.T) {
+	v4 := origDstKey{ip: net.IPv4(216, 239, 32, 21).To4(), port: 443}
+	if got := v4.addrString(); got != "216.239.32.21:443" {
+		t.Fatalf("v4 addrString = %q, want 216.239.32.21:443", got)
+	}
+	v6 := origDstKey{ip: net.ParseIP("2606:4700:4700::1111"), port: 443}
+	if got := v6.addrString(); got != "[2606:4700:4700::1111]:443" {
+		t.Fatalf("v6 addrString = %q, want [2606:4700:4700::1111]:443", got)
 	}
 }

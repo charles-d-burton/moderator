@@ -9,9 +9,9 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -21,41 +21,60 @@ import (
 )
 
 const (
+	soReusePort         = 15 // Linux SOL_SOCKET SO_REUSEPORT
 	ipPktInfo           = 8  // Linux SOL_IP IP_PKTINFO
 	ipRecvOrigDstAddr   = 20 // Linux SOL_IP IP_RECVORIGDSTADDR / IP_ORIGDSTADDR
 	ipv6RecvPktInfo     = 49 // Linux SOL_IPV6 IPV6_RECVPKTINFO
-	ipv6PktInfo         = 50 // Linux SOL_IPV6 IPV6_PKTINFO
 	ipv6RecvOrigDstAddr = 74 // Linux SOL_IPV6 IPV6_RECVORIGDSTADDR / IPV6_ORIGDSTADDR
 )
 
-// transparentUDPConn wraps a Linux dual-stack IP_TRANSPARENT / IPV6_TRANSPARENT
-// UDP socket so quic-go can transparently intercept IPv4 & IPv6 QUIC/HTTP/3 packets
-// redirected by eBPF + nftables TPROXY. It extracts each client's original destination
-// IP via IP_RECVORIGDSTADDR / IPV6_RECVORIGDSTADDR and replies with IP_PKTINFO /
-// IPV6_PKTINFO so return datagrams carry the expected source IP.
-// Uses a lock-free sync.Map (HashTrieMap) — zero mutexes.
-type transparentUDPConn struct {
-	udp     *net.UDPConn
-	origDst sync.Map // clientAddr.String() -> net.IP original destination IP (IPv4 or IPv6)
+type origDstKey struct {
+	ip   net.IP
+	port uint16
 }
 
-func listenTransparentUDP(ctx context.Context, addr string) (*transparentUDPConn, error) {
+func (k origDstKey) addrString() string {
+	return net.JoinHostPort(k.ip.String(), fmt.Sprintf("%d", k.port))
+}
+
+type cachedReplySock struct {
+	conn       *net.UDPConn
+	lastUsedNs atomic.Int64
+}
+
+// transparentUDPConn wraps an explicit IPv4 or IPv6 Linux IP_TRANSPARENT UDP
+// socket so quic-go can transparently intercept QUIC/HTTP/3 packets redirected
+// by eBPF + nftables TPROXY.
+//
+// Crucially, Linux UDP TPROXY receives packets on :18443 while clients expect
+// replies from the ORIGINAL destination IP AND port (typically :443).
+// transparentUDPConn extracts (origIP, origPort) via IP_RECVORIGDSTADDR /
+// IPV6_RECVORIGDSTADDR and replies from a cached IP_TRANSPARENT socket bound
+// directly to origIP:origPort so both source IP and source port (443) match!
+// Uses lock-free sync.Map + atomic.Int64 — zero mutexes.
+type transparentUDPConn struct {
+	udp        *net.UDPConn
+	isV6       bool
+	origDst    sync.Map // clientAddr.String() -> origDstKey
+	replySocks sync.Map // origDstKey.addrString() -> *cachedReplySock
+	closeCh    chan struct{}
+	closeOnce  sync.Once
+}
+
+func listenTransparentUDPV4(ctx context.Context, addr string) (*transparentUDPConn, error) {
 	lc := net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {
 			var sockErr error
 			err := c.Control(func(fd uintptr) {
-				v4Err := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1)
-				v6Err := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6Transparent, 1)
-				if v4Err != nil && v6Err != nil {
-					sockErr = v4Err
+				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1); e != nil {
+					sockErr = e
 					return
 				}
-				// Enable IPv4 original-destination & pktinfo (best-effort on IPv6-only sockets)
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipRecvOrigDstAddr, 1)
+				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipRecvOrigDstAddr, 1); e != nil {
+					sockErr = e
+					return
+				}
 				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipPktInfo, 1)
-				// Enable IPv6 original-destination & pktinfo (best-effort on IPv4-only sockets)
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6RecvOrigDstAddr, 1)
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6RecvPktInfo, 1)
 			})
 			if err != nil {
 				return err
@@ -63,7 +82,7 @@ func listenTransparentUDP(ctx context.Context, addr string) (*transparentUDPConn
 			return sockErr
 		},
 	}
-	pc, err := lc.ListenPacket(ctx, "udp", addr)
+	pc, err := lc.ListenPacket(ctx, "udp4", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +91,48 @@ func listenTransparentUDP(ctx context.Context, addr string) (*transparentUDPConn
 		_ = pc.Close()
 		return nil, errors.New("expected *net.UDPConn")
 	}
-	return &transparentUDPConn{udp: uc}, nil
+	t := &transparentUDPConn{udp: uc, isV6: false, closeCh: make(chan struct{})}
+	go t.reapIdleReplySockets()
+	return t, nil
+}
+
+func listenTransparentUDPV6(ctx context.Context, addr string) (*transparentUDPConn, error) {
+	lc := net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(fd uintptr) {
+				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6V6Only, 1); e != nil {
+					sockErr = e
+					return
+				}
+				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6Transparent, 1); e != nil {
+					sockErr = e
+					return
+				}
+				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6RecvOrigDstAddr, 1); e != nil {
+					sockErr = e
+					return
+				}
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6RecvPktInfo, 1)
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	pc, err := lc.ListenPacket(ctx, "udp6", addr)
+	if err != nil {
+		return nil, err
+	}
+	uc, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, errors.New("expected *net.UDPConn")
+	}
+	t := &transparentUDPConn{udp: uc, isV6: true, closeCh: make(chan struct{})}
+	go t.reapIdleReplySockets()
+	return t, nil
 }
 
 func (t *transparentUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -81,8 +141,8 @@ func (t *transparentUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if err != nil {
 		return n, raddr, err
 	}
-	if origIP, ok := parseOrigDstIP(oob[:oobn]); ok && raddr != nil {
-		t.origDst.Store(raddr.String(), origIP)
+	if orig, ok := parseOrigDstAddr(oob[:oobn]); ok && raddr != nil {
+		t.origDst.Store(raddr.String(), orig)
 	}
 	return n, raddr, nil
 }
@@ -93,26 +153,99 @@ func (t *transparentUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return t.udp.WriteTo(p, addr)
 	}
 	if raw, found := t.origDst.Load(uaddr.String()); found {
-		srcIP := raw.(net.IP)
-		if v4 := srcIP.To4(); v4 != nil {
-			var ip4 [4]byte
-			copy(ip4[:], v4)
-			oob := buildIPv4PktInfoOOB(ip4)
-			n, _, err := t.udp.WriteMsgUDP(p, oob, uaddr)
-			return n, err
-		}
-		if v6 := srcIP.To16(); v6 != nil {
-			var ip6 [16]byte
-			copy(ip6[:], v6)
-			oob := buildIPv6PktInfoOOB(ip6)
-			n, _, err := t.udp.WriteMsgUDP(p, oob, uaddr)
-			return n, err
+		orig := raw.(origDstKey)
+		if sock, err := t.getOrCreateReplySock(orig); err == nil {
+			return sock.WriteToUDP(p, uaddr)
 		}
 	}
 	return t.udp.WriteToUDP(p, uaddr)
 }
 
-func (t *transparentUDPConn) Close() error                       { return t.udp.Close() }
+func (t *transparentUDPConn) getOrCreateReplySock(orig origDstKey) (*net.UDPConn, error) {
+	key := orig.addrString()
+	nowNs := time.Now().UnixNano()
+	if raw, ok := t.replySocks.Load(key); ok {
+		entry := raw.(*cachedReplySock)
+		entry.lastUsedNs.Store(nowNs)
+		return entry.conn, nil
+	}
+
+	network := "udp4"
+	if orig.ip.To4() == nil {
+		network = "udp6"
+	}
+	lc := net.ListenConfig{
+		Control: func(netw, address string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(fd uintptr) {
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort, 1)
+				if network == "udp6" {
+					_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6V6Only, 1)
+					sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6Transparent, 1)
+				} else {
+					sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1)
+				}
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	pc, err := lc.ListenPacket(context.Background(), network, key)
+	if err != nil {
+		return nil, err
+	}
+	uc, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, errors.New("expected *net.UDPConn for transparent reply")
+	}
+	entry := &cachedReplySock{conn: uc}
+	entry.lastUsedNs.Store(nowNs)
+	actual, loaded := t.replySocks.LoadOrStore(key, entry)
+	if loaded {
+		_ = uc.Close()
+		existing := actual.(*cachedReplySock)
+		existing.lastUsedNs.Store(nowNs)
+		return existing.conn, nil
+	}
+	return uc, nil
+}
+
+func (t *transparentUDPConn) reapIdleReplySockets() {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.closeCh:
+			return
+		case <-ticker.C:
+			cutoff := time.Now().Add(-2 * time.Minute).UnixNano()
+			t.replySocks.Range(func(k, v any) bool {
+				entry := v.(*cachedReplySock)
+				if entry.lastUsedNs.Load() < cutoff {
+					if _, loaded := t.replySocks.LoadAndDelete(k); loaded {
+						_ = entry.conn.Close()
+					}
+				}
+				return true
+			})
+		}
+	}
+}
+
+func (t *transparentUDPConn) Close() error {
+	t.closeOnce.Do(func() { close(t.closeCh) })
+	t.replySocks.Range(func(k, v any) bool {
+		if _, loaded := t.replySocks.LoadAndDelete(k); loaded {
+			_ = v.(*cachedReplySock).conn.Close()
+		}
+		return true
+	})
+	return t.udp.Close()
+}
 func (t *transparentUDPConn) LocalAddr() net.Addr                { return t.udp.LocalAddr() }
 func (t *transparentUDPConn) SetDeadline(dl time.Time) error     { return t.udp.SetDeadline(dl) }
 func (t *transparentUDPConn) SetReadDeadline(dl time.Time) error { return t.udp.SetReadDeadline(dl) }
@@ -130,78 +263,58 @@ func (t *transparentUDPConn) SyscallConn() (syscall.RawConn, error) {
 	return t.udp.SyscallConn()
 }
 
-func parseOrigDstIP(oob []byte) (net.IP, bool) {
+func parseOrigDstAddr(oob []byte) (origDstKey, bool) {
 	msgs, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {
-		return nil, false
+		return origDstKey{}, false
 	}
 	for _, m := range msgs {
 		if m.Header.Level == syscall.SOL_IP && m.Header.Type == ipRecvOrigDstAddr && len(m.Data) >= 8 {
-			// struct sockaddr_in: family(2), port(2), sin_addr(4)
+			// struct sockaddr_in: family(2), port_be(2), sin_addr(4)
+			port := binary.BigEndian.Uint16(m.Data[2:4])
 			ip := make(net.IP, 4)
 			copy(ip, m.Data[4:8])
-			return ip, true
+			return origDstKey{ip: ip, port: port}, true
 		}
 		if m.Header.Level == syscall.SOL_IPV6 && m.Header.Type == ipv6RecvOrigDstAddr && len(m.Data) >= 24 {
-			// struct sockaddr_in6: family(2), port(2), flowinfo(4), sin6_addr(16)
+			// struct sockaddr_in6: family(2), port_be(2), flowinfo(4), sin6_addr(16)
+			port := binary.BigEndian.Uint16(m.Data[2:4])
 			ip := make(net.IP, 16)
 			copy(ip, m.Data[8:24])
-			return ip, true
+			return origDstKey{ip: ip, port: port}, true
 		}
 	}
-	return nil, false
+	return origDstKey{}, false
 }
 
-func buildIPv4PktInfoOOB(srcIP [4]byte) []byte {
-	// struct in_pktinfo { int ipi_ifindex; struct in_addr ipi_spec_dst; struct in_addr ipi_addr; }
-	var info [12]byte
-	copy(info[4:8], srcIP[:])
-	cmsgLen := syscall.CmsgLen(len(info))
-	buf := make([]byte, syscall.CmsgSpace(len(info)))
-	hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&buf[0]))
-	hdr.Level = syscall.SOL_IP
-	hdr.Type = ipPktInfo
-	hdr.SetLen(cmsgLen)
-	offset := syscall.CmsgLen(0)
-	copy(buf[offset:offset+len(info)], info[:])
-	// Ensure byte order safety for unused int field.
-	binary.NativeEndian.PutUint32(buf[offset:offset+4], 0)
-	return buf
-}
-
-func buildIPv6PktInfoOOB(srcIP [16]byte) []byte {
-	// struct in6_pktinfo { struct in6_addr ipi6_addr (16); unsigned int ipi6_ifindex (4); }
-	var info [20]byte
-	copy(info[0:16], srcIP[:])
-	cmsgLen := syscall.CmsgLen(len(info))
-	buf := make([]byte, syscall.CmsgSpace(len(info)))
-	hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&buf[0]))
-	hdr.Level = syscall.SOL_IPV6
-	hdr.Type = ipv6PktInfo
-	hdr.SetLen(cmsgLen)
-	offset := syscall.CmsgLen(0)
-	copy(buf[offset:offset+len(info)], info[:])
-	binary.NativeEndian.PutUint32(buf[offset+16:offset+20], 0)
-	return buf
-}
-
-// startTransparentQUIC binds a Linux IP_TRANSPARENT UDP socket and serves native
-// HTTP/3 (QUIC) MITM traffic redirected by Moderator's TC eBPF program.
+// startTransparentQUIC binds dedicated IPv4 and IPv6 Linux IP_TRANSPARENT UDP
+// sockets and serves native HTTP/3 (QUIC) MITM traffic redirected by eBPF.
 func (s *Server) startTransparentQUIC(ctx context.Context, addr string) error {
-	pc, err := listenTransparentUDP(ctx, addr)
+	pc4, err := listenTransparentUDPV4(ctx, addr)
 	if err != nil {
 		return err
 	}
-	s.tproxyQUIC = pc
-	h3Srv := s.NewHTTP3Server("")
-	s.quicSrv = h3Srv
-	s.logger.Info("transparent TPROXY QUIC/HTTP3 MITM listener active", "addr", pc.LocalAddr().String())
-
+	s.tproxyQUIC = pc4
+	h3Srv4 := s.NewHTTP3Server("")
+	s.quicSrv = h3Srv4
+	s.logger.Info("transparent TPROXY QUIC/HTTP3 IPv4 MITM listener active", "addr", pc4.LocalAddr().String())
 	go func() {
-		if err := h3Srv.Serve(pc); err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
-			s.logger.Error("transparent QUIC/HTTP3 listener stopped", "err", err)
+		if err := h3Srv4.Serve(pc4); err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+			s.logger.Error("transparent QUIC/HTTP3 IPv4 listener stopped", "err", err)
 		}
 	}()
+
+	if pc6, err6 := listenTransparentUDPV6(ctx, addr); err6 == nil {
+		s.tproxyQUIC6 = pc6
+		h3Srv6 := s.NewHTTP3Server("")
+		s.quicSrv6 = h3Srv6
+		s.logger.Info("transparent TPROXY QUIC/HTTP3 IPv6 MITM listener active", "addr", pc6.LocalAddr().String())
+		go func() {
+			if err := h3Srv6.Serve(pc6); err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+				s.logger.Error("transparent QUIC/HTTP3 IPv6 listener stopped", "err", err)
+			}
+		}()
+	}
 	return nil
 }
 
