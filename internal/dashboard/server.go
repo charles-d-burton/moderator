@@ -1315,7 +1315,7 @@ func defaultModelForProvider(provider string) string {
 	case "anthropic":
 		return "claude-3-5-haiku-latest"
 	case "gemini":
-		return "gemini-2.5-flash"
+		return "gemini-3.5-flash-lite"
 	case "ollama":
 		return "llama3.2"
 	default:

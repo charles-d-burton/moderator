@@ -145,7 +145,7 @@ type PolicyConfig struct {
 
 type AIConfig struct {
 	Provider          string            `yaml:"provider" json:"provider"`                       // openai, ollama, anthropic, gemini, heuristic
-	Model             string            `yaml:"model" json:"model"`                             // e.g. gpt-4o-mini, llama3.2, claude-3-5-haiku-latest, gemini-2.5-flash
+	Model             string            `yaml:"model" json:"model"`                             // e.g. gpt-4o-mini, llama3.2, claude-3-5-haiku-latest, gemini-3.5-flash-lite
 	Endpoint          string            `yaml:"endpoint" json:"endpoint"`                       // Custom base URL (OpenAI-compatible / Ollama / vLLM)
 	APIKey            string            `yaml:"api_key" json:"api_key,omitempty"`               // Literal key or overridden by env var
 	APIKeyEnv         string            `yaml:"api_key_env" json:"api_key_env,omitempty"`       // Env var name holding API key (e.g. OPENAI_API_KEY)
@@ -347,6 +347,7 @@ func Default() *Config {
 				"teams.cloud.microsoft",
 				"outlook.cloud.microsoft",
 				"ecs.nel.measure.office.net",
+				"play.googleapis.com",
 			},
 		},
 		AI: AIConfig{

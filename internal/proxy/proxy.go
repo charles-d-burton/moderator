@@ -993,10 +993,16 @@ func isBrowserNoiseRequest(r *http.Request) bool {
 		return true
 	}
 	if strings.HasPrefix(p, "/$rpc/") ||
+		strings.Contains(p, "/multi-watch/") ||
+		strings.HasSuffix(p, "/channel") ||
 		strings.HasSuffix(p, "/generate_204") ||
 		strings.HasSuffix(p, "/complete/search") ||
 		strings.HasSuffix(p, "/suggest") ||
 		strings.HasSuffix(p, "/ping") {
+		return true
+	}
+	rawQ := strings.ToLower(r.URL.RawQuery)
+	if strings.Contains(rawQ, "type=xmlhttp") || strings.Contains(rawQ, "rid=rpc") {
 		return true
 	}
 	return false

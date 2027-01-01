@@ -220,7 +220,7 @@ func (c *Config) resolveAI() {
 		case "anthropic":
 			c.AI.Model = "claude-3-5-haiku-latest"
 		case "gemini":
-			c.AI.Model = "gemini-2.5-flash"
+			c.AI.Model = "gemini-3.5-flash-lite"
 		case "ollama":
 			c.AI.Model = "llama3.2"
 		default:

@@ -401,7 +401,7 @@ func (g *GeminiInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 	}
 	model := g.cfg.Model
 	if model == "" {
-		model = "gemini-2.5-flash"
+		model = "gemini-3.5-flash-lite"
 	}
 
 	genCfg := map[string]any{
@@ -409,10 +409,13 @@ func (g *GeminiInspector) Inspect(ctx context.Context, page PageSnapshot) (Decis
 		"maxOutputTokens":  outputTokenCap(g.cfg),
 		"responseMimeType": "application/json",
 	}
-	// Disable hidden chain-of-thought reasoning tokens on Gemini 2.5 Flash models so
-	// fast webpage classification costs ~85% fewer tokens and responds in ~300ms.
+	// Minimize hidden chain-of-thought reasoning tokens so fast webpage classification
+	// costs ~85% fewer tokens and responds in ~250-350ms.
 	lowerModel := strings.ToLower(model)
-	if strings.Contains(lowerModel, "2.5") && strings.Contains(lowerModel, "flash") {
+	switch {
+	case strings.Contains(lowerModel, "gemini-3"):
+		genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": "minimal"}
+	case strings.Contains(lowerModel, "2.5") && strings.Contains(lowerModel, "flash"):
 		genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 0}
 	}
 
