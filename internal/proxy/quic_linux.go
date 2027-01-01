@@ -37,6 +37,13 @@ func (k origDstKey) addrString() string {
 	return net.JoinHostPort(k.ip.String(), fmt.Sprintf("%d", k.port))
 }
 
+const maxOrigDstEntries = 32768
+
+type cachedOrigDst struct {
+	key        origDstKey
+	lastSeenNs atomic.Int64
+}
+
 type cachedReplySock struct {
 	conn       *net.UDPConn
 	lastUsedNs atomic.Int64
@@ -51,14 +58,15 @@ type cachedReplySock struct {
 // transparentUDPConn extracts (origIP, origPort) via IP_RECVORIGDSTADDR /
 // IPV6_RECVORIGDSTADDR and replies from a cached IP_TRANSPARENT socket bound
 // directly to origIP:origPort so both source IP and source port (443) match!
-// Uses lock-free sync.Map + atomic.Int64 — zero mutexes.
+// Uses lock-free sync.Map + atomic.Int64 with bounded idle reaping — zero mutexes.
 type transparentUDPConn struct {
-	udp        *net.UDPConn
-	isV6       bool
-	origDst    sync.Map // clientAddr.String() -> origDstKey
-	replySocks sync.Map // origDstKey.addrString() -> *cachedReplySock
-	closeCh    chan struct{}
-	closeOnce  sync.Once
+	udp          *net.UDPConn
+	isV6         bool
+	origDst      sync.Map // clientAddr.String() -> *cachedOrigDst
+	origDstCount atomic.Int64
+	replySocks   sync.Map // origDstKey.addrString() -> *cachedReplySock
+	closeCh      chan struct{}
+	closeOnce    sync.Once
 }
 
 func listenTransparentUDPV4(ctx context.Context, addr string) (*transparentUDPConn, error) {
@@ -142,7 +150,22 @@ func (t *transparentUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		return n, raddr, err
 	}
 	if orig, ok := parseOrigDstAddr(oob[:oobn]); ok && raddr != nil {
-		t.origDst.Store(raddr.String(), orig)
+		nowNs := time.Now().UnixNano()
+		clientKey := raddr.String()
+		if raw, exists := t.origDst.Load(clientKey); exists {
+			entry := raw.(*cachedOrigDst)
+			entry.lastSeenNs.Store(nowNs)
+		} else {
+			if t.origDstCount.Load() >= maxOrigDstEntries {
+				t.origDst.Clear()
+				t.origDstCount.Store(0)
+			}
+			entry := &cachedOrigDst{key: orig}
+			entry.lastSeenNs.Store(nowNs)
+			if _, existed := t.origDst.Swap(clientKey, entry); !existed {
+				t.origDstCount.Add(1)
+			}
+		}
 	}
 	return n, raddr, nil
 }
@@ -153,8 +176,9 @@ func (t *transparentUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return t.udp.WriteTo(p, addr)
 	}
 	if raw, found := t.origDst.Load(uaddr.String()); found {
-		orig := raw.(origDstKey)
-		if sock, err := t.getOrCreateReplySock(orig); err == nil {
+		entry := raw.(*cachedOrigDst)
+		entry.lastSeenNs.Store(time.Now().UnixNano())
+		if sock, err := t.getOrCreateReplySock(entry.key); err == nil {
 			return sock.WriteToUDP(p, uaddr)
 		}
 	}
@@ -228,6 +252,14 @@ func (t *transparentUDPConn) reapIdleReplySockets() {
 				if entry.lastUsedNs.Load() < cutoff {
 					if _, loaded := t.replySocks.LoadAndDelete(k); loaded {
 						_ = entry.conn.Close()
+					}
+				}
+				return true
+			})
+			t.origDst.Range(func(k, v any) bool {
+				if v.(*cachedOrigDst).lastSeenNs.Load() < cutoff {
+					if _, loaded := t.origDst.LoadAndDelete(k); loaded {
+						t.origDstCount.Add(-1)
 					}
 				}
 				return true

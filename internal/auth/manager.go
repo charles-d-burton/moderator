@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charles-d-burton/moderator/internal/config"
@@ -23,14 +24,17 @@ type cachedSession struct {
 	expiresAt time.Time
 }
 
+const maxCachedSessions = 4096
+
 // Manager coordinates local password auth, OIDC SSO (Google, Entra, Okta, etc.),
-// HttpOnly session management (lock-free HashTrieMap L1 + SQLite L2), and RBAC.
+// HttpOnly session management (lock-free HashTrieMap L1 + DB L2), and RBAC.
 type Manager struct {
-	cfg      config.AuthConfig
-	store    *store.Store
-	oidc     *OIDCClient
-	logger   *slog.Logger
-	sessions sync.Map // token -> *cachedSession
+	cfg          config.AuthConfig
+	store        *store.Store
+	oidc         *OIDCClient
+	logger       *slog.Logger
+	sessions     sync.Map // token -> *cachedSession
+	sessionCount atomic.Int64
 }
 
 func NewManager(cfg config.AuthConfig, classroomCfg config.ClassroomConfig, st *store.Store, logger *slog.Logger) *Manager {
@@ -142,7 +146,7 @@ func (m *Manager) CreateSession(ctx context.Context, w http.ResponseWriter, u st
 	}); err != nil {
 		return "", err
 	}
-	m.sessions.Store(tok, &cachedSession{user: u, expiresAt: exp})
+	m.putSession(tok, u, exp)
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    tok,
@@ -158,7 +162,9 @@ func (m *Manager) CreateSession(ctx context.Context, w http.ResponseWriter, u st
 // ClearSession logs out the current session cookie.
 func (m *Manager) ClearSession(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
-		m.sessions.Delete(c.Value)
+		if _, loaded := m.sessions.LoadAndDelete(c.Value); loaded {
+			m.sessionCount.Add(-1)
+		}
 		_ = m.store.DeleteSession(ctx, c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -196,21 +202,46 @@ func (m *Manager) CurrentUser(r *http.Request) *store.User {
 			u := cs.user
 			return &u
 		}
-		m.sessions.Delete(tok)
+		if _, loaded := m.sessions.LoadAndDelete(tok); loaded {
+			m.sessionCount.Add(-1)
+		}
 	}
 	sess, u, err := m.store.GetSessionWithUser(r.Context(), tok)
 	if err != nil || sess == nil || u == nil {
 		return nil
 	}
-	m.sessions.Store(tok, &cachedSession{user: *u, expiresAt: sess.ExpiresAt})
+	m.putSession(tok, *u, sess.ExpiresAt)
 	return u
+}
+
+func (m *Manager) putSession(tok string, u store.User, exp time.Time) {
+	if m.sessionCount.Load() >= maxCachedSessions {
+		now := time.Now().UTC()
+		m.sessions.Range(func(k, v any) bool {
+			if !now.Before(v.(*cachedSession).expiresAt) {
+				if _, loaded := m.sessions.LoadAndDelete(k); loaded {
+					m.sessionCount.Add(-1)
+				}
+			}
+			return true
+		})
+		if m.sessionCount.Load() >= maxCachedSessions {
+			m.sessions.Clear()
+			m.sessionCount.Store(0)
+		}
+	}
+	if _, existed := m.sessions.Swap(tok, &cachedSession{user: u, expiresAt: exp}); !existed {
+		m.sessionCount.Add(1)
+	}
 }
 
 // InvalidateUserSessions evicts cached sessions for a user (e.g. after role change or deactivation).
 func (m *Manager) InvalidateUserSessions(userID int64) {
 	m.sessions.Range(func(k, v any) bool {
 		if v.(*cachedSession).user.ID == userID {
-			m.sessions.Delete(k)
+			if _, loaded := m.sessions.LoadAndDelete(k); loaded {
+				m.sessionCount.Add(-1)
+			}
 		}
 		return true
 	})
