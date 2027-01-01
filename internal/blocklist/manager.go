@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -47,16 +48,24 @@ type cacheReq struct {
 	done      chan struct{}
 }
 
+type dynamicBlockEntry struct {
+	matched   string
+	source    string
+	expiresAt time.Time
+}
+
 // Manager maintains selectable categorized HaGeZi/external blocklist feeds and
 // custom teacher rules using a channel-owned state actor and atomic.Pointer
 // snapshots (zero mutexes).
 type Manager struct {
-	cfg      config.BlocklistConfig
-	store    *store.Store
-	client   *http.Client
-	logger   *slog.Logger
-	snapshot atomic.Pointer[RuleSnapshot]
-	cacheCh  chan cacheReq
+	cfg            config.BlocklistConfig
+	store          *store.Store
+	client         *http.Client
+	logger         *slog.Logger
+	snapshot       atomic.Pointer[RuleSnapshot]
+	cacheCh        chan cacheReq
+	dynamicBlocks  sync.Map // normalized domain -> *dynamicBlockEntry (bounded at 8192)
+	dynamicCount   atomic.Int64
 }
 
 func NewManager(cfg config.BlocklistConfig, st *store.Store, logger *slog.Logger) *Manager {
@@ -431,7 +440,42 @@ func (m *Manager) CheckBlacklist(domain, rawURL string) (bool, string, string) {
 	if ok, matched, src := snap.FeedBlacklist.Match(domain); ok {
 		return true, matched, src
 	}
+	// Check dynamic CNAME-cloaking blocks recorded by the DNS filter so the HTTP/HTTPS
+	// proxy serves the exact CNAME block reason on the Moderator block page.
+	if raw, ok := m.dynamicBlocks.Load(NormalizeDomain(domain)); ok {
+		entry := raw.(*dynamicBlockEntry)
+		if time.Now().UTC().Before(entry.expiresAt) {
+			return true, entry.matched, entry.source
+		}
+		if _, loaded := m.dynamicBlocks.LoadAndDelete(NormalizeDomain(domain)); loaded {
+			m.dynamicCount.Add(-1)
+		}
+	}
 	return false, "", ""
+}
+
+// RecordDynamicBlock stores a temporary lock-free block reason (e.g. DNS CNAME cloaking)
+// so when the browser connects over HTTP/HTTPS/QUIC it receives a full Moderator block page
+// explaining the exact CNAME match.
+func (m *Manager) RecordDynamicBlock(domain, matched, source string, ttl time.Duration) {
+	d := NormalizeDomain(domain)
+	if d == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	if m.dynamicCount.Load() >= 8192 {
+		m.dynamicBlocks.Clear()
+		m.dynamicCount.Store(0)
+	}
+	if _, existed := m.dynamicBlocks.Swap(d, &dynamicBlockEntry{
+		matched:   matched,
+		source:    source,
+		expiresAt: time.Now().UTC().Add(ttl),
+	}); !existed {
+		m.dynamicCount.Add(1)
+	}
 }
 
 // CheckWhitelist checks URL prefix and domain whitelist rules.

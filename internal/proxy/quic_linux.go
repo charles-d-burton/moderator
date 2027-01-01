@@ -484,17 +484,12 @@ func (s *Server) NewHTTP3Server(upstreamPortOverride string) *http3.Server {
 			}
 			domain := blocklist.NormalizeDomain(host)
 
-			// Stage 1: Blacklist fast-drop during QUIC TLS 1.3 handshake.
-			if blocked, matched, src := s.lists.CheckBlacklist(domain, "https://"+domain+"/"); blocked {
-				s.engine.RecordAudit(context.Background(), "", "QUIC-TLS", domain, "https://"+domain+"/", policy.Result{
-					Action:     policy.ActionBlock,
-					Source:     "blacklist",
-					Category:   src,
-					Reason:     fmt.Sprintf("QUIC/HTTP3 SNI blocked by blacklist %q (%s)", matched, src),
-					Confidence: 1.0,
-					Scope:      "domain",
-				}, time.Since(start))
-				return nil, fmt.Errorf("blocked by Moderator blacklist (%s)", matched)
+			// Stage 1: Blacklist fast-path during QUIC TLS 1.3 handshake.
+			// NEVER dial the blacklisted upstream! Mint a local School CA leaf cert
+			// directly so the HTTP/3 handler immediately serves the full Moderator
+			// Block Page with the exact blacklist rule, category, and review button.
+			if blocked, _, _ := s.lists.CheckBlacklist(domain, "https://"+domain+"/"); blocked {
+				return s.authority.CertForHost(host)
 			}
 
 			// Step 2: Strictly verify far-end origin TLS 1.3 cert BEFORE minting leaf cert!

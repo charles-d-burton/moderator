@@ -300,18 +300,37 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	clientIP := clientIPFromAddr(r.RemoteAddr)
 	studentID, studentEmail := s.resolveStudent(clientIP, r)
 
-	// Stage 1: Blacklist fast-drop BEFORE TLS handshake or upstream dial.
+	// Stage 1: Blacklist fast-path — NEVER dial the blacklisted upstream server!
+	// Instead, terminate TLS locally using the School Root CA and serve the full
+	// Material Design 3 Moderator Block Page with the exact blacklist reason & review button.
 	if blocked, matched, src := s.lists.CheckBlacklist(domain, "https://"+domain+"/"); blocked {
 		res := policy.Result{
 			Action:     policy.ActionBlock,
 			Source:     "blacklist",
 			Category:   src,
-			Reason:     fmt.Sprintf("CONNECT blocked by blacklist %q (%s)", matched, src),
+			Reason:     fmt.Sprintf("Matched blacklist rule %q (%s)", matched, src),
 			Confidence: 1.0,
 			Scope:      "domain",
 		}
-		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, http.MethodConnect, domain, "https://"+domain+"/", res, time.Since(start))
-		http.Error(w, "Blocked by Moderator ("+res.Reason+")", http.StatusForbidden)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, http.MethodConnect, domain, "https://"+domain+"/", res, time.Since(start))
+			http.Error(w, "Blocked by Moderator ("+res.Reason+")", http.StatusForbidden)
+			return
+		}
+		clientConn, _, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		s.activeConn.Add(1)
+		defer func() {
+			s.activeConn.Add(-1)
+			_ = clientConn.Close()
+		}()
+		if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		s.serveBlacklistBlockTLS(clientConn, host, clientIP, studentID, studentEmail, res, start)
 		return
 	}
 
@@ -406,6 +425,53 @@ func (s *Server) verifyUpstreamCertificate(host, targetAddr string) (*x509.Certi
 		return nil, errors.New("upstream server presented no TLS certificate")
 	}
 	return state.PeerCertificates[0], nil
+}
+
+// serveBlacklistBlockTLS terminates TLS locally using a School Root CA leaf
+// certificate WITHOUT ever dialing the blacklisted upstream server, and serves
+// the full Material Design 3 Block Page (or JSON block response) with the exact
+// blacklist rule, feed/category, reason, and "Request Teacher Review" button.
+func (s *Server) serveBlacklistBlockTLS(
+	clientConn net.Conn,
+	host, clientIP string,
+	studentID int64,
+	studentEmail string,
+	res policy.Result,
+	start time.Time,
+) {
+	domain := blocklist.NormalizeDomain(host)
+	tlsConn := tls.Server(clientConn, s.authority.TLSConfig(host))
+	_ = tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := tlsConn.Handshake(); err != nil {
+		// Record audit even if client aborted TLS (e.g. non-browser / pinned app).
+		s.engine.RecordAuditForStudent(context.Background(), clientIP, studentID, studentEmail, "TLS-BLACKLIST", domain, "https://"+domain+"/", res, time.Since(start))
+		_ = tlsConn.Close()
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+
+	var logged atomic.Bool
+	ln := newOneShotListener(tlsConn)
+	blkSrv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			reqHost := req.Host
+			if reqHost == "" {
+				reqHost = host
+			}
+			fullURL := fmt.Sprintf("https://%s%s", reqHost, req.URL.RequestURI())
+			if !logged.Swap(true) {
+				s.engine.RecordAuditForStudent(req.Context(), clientIP, studentID, studentEmail, req.Method, domain, fullURL, res, time.Since(start))
+			}
+			w.Header().Set("Connection", "close")
+			s.writeAdaptiveBlockResponse(w, req, fullURL, domain, res, blockFormatHTML)
+		}),
+	}
+	_ = blkSrv.Serve(ln)
+	if !logged.Load() {
+		s.engine.RecordAuditForStudent(context.Background(), clientIP, studentID, studentEmail, "TLS-BLACKLIST", domain, "https://"+domain+"/", res, time.Since(start))
+	}
 }
 
 func (s *Server) serveMITMConn(clientConn net.Conn, host, targetAddr, clientIP string, studentID int64, studentEmail string) {

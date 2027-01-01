@@ -149,9 +149,16 @@ func TestEndToEndQUICHTTP3MITMPageLevelAllowance(t *testing.T) {
 		t.Fatalf("expected 403 block page over HTTP/3, got %d", resp2.StatusCode)
 	}
 
-	// Test C: Blacklisted domain over QUIC -> rejected during QUIC TLS 1.3 handshake!
-	if _, err := h3Client.Get("https://blocked-quic.example/index.html"); err == nil {
-		t.Fatalf("expected QUIC handshake to fail for blacklisted domain")
+	// Test C: Blacklisted domain over QUIC -> returns HTTP 403 Moderator Block Page
+	// with exact blacklist reason over HTTP/3 (ZERO upstream dial!).
+	resp3, err := h3Client.Get("https://blocked-quic.example/index.html")
+	if err != nil {
+		t.Fatalf("expected HTTP/3 block page for blacklisted domain, got transport error: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden || resp3.Header.Get("X-Moderator-Source") != "blacklist" || !strings.Contains(string(body3), "blocked-quic.example") {
+		t.Fatalf("expected 403 blacklist block page over HTTP/3, got code=%d source=%q body=%s", resp3.StatusCode, resp3.Header.Get("X-Moderator-Source"), string(body3))
 	}
 }
 

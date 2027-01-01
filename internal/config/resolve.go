@@ -98,6 +98,13 @@ func (c *Config) Resolve() ResolveResult {
 		if c.EBPF.QUICMode == "inspect" && c.Proxy.TransparentQUICAddr == "" {
 			c.Proxy.TransparentQUICAddr = ":18443"
 		}
+		// In transparent gateway mode, default DNS blacklisted replies to a dedicated
+		// non-local RFC 2544 sinkhole IP (198.18.0.1 / fd00:100:ffff::1) instead of NXDOMAIN
+		// so student browsers hit TPROXY HTTP/HTTPS/QUIC and receive the full Moderator
+		// Block Page with the exact HaGeZi/custom blacklist reason!
+		if strings.TrimSpace(c.DNS.SinkholeIP) == "" {
+			c.DNS.SinkholeIP = "198.18.0.1"
+		}
 	}
 
 	// 4. Auto-detect upstream DNS servers from /etc/resolv.conf if not specified.

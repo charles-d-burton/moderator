@@ -69,4 +69,18 @@ func TestDNSFilterBlocksBlacklistedDomain(t *testing.T) {
 	if !ok || !aaaa.AAAA.Equal(net.IPv6zero) {
 		t.Fatalf("expected AAAA :: sinkhole, got %+v", wSink.reply.Answer[0])
 	}
+
+	// Verify gateway block-page sinkhole mode (198.18.0.1 / fd00:100:ffff::1) routes
+	// blacklisted IPv4 & IPv6 web requests to TPROXY so browsers show the full block page!
+	bpSrv := NewServer(config.DNSConfig{Enabled: true, SinkholeIP: "198.18.0.1"}, config.EBPFConfig{}, lists, st, nil, nil)
+	wBP4 := &fakeDNSWriter{}
+	bpSrv.HandleDNS(wBP4, req)
+	if wBP4.reply == nil || len(wBP4.reply.Answer) != 1 || !wBP4.reply.Answer[0].(*dns.A).A.Equal(net.ParseIP("198.18.0.1")) {
+		t.Fatalf("expected A 198.18.0.1 block-page sinkhole, got %+v", wBP4.reply)
+	}
+	wBP6 := &fakeDNSWriter{}
+	bpSrv.HandleDNS(wBP6, req6)
+	if wBP6.reply == nil || len(wBP6.reply.Answer) != 1 || !wBP6.reply.Answer[0].(*dns.AAAA).AAAA.Equal(net.ParseIP("fd00:100:ffff::1")) {
+		t.Fatalf("expected AAAA fd00:100:ffff::1 block-page sinkhole, got %+v", wBP6.reply)
+	}
 }

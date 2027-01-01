@@ -163,9 +163,19 @@ func TestEndToEndTLS13MITMCertMirroringAndPageLevelAllowance(t *testing.T) {
 		t.Fatalf("expected proxy to refuse MITM on origin with untrusted far-end certificate")
 	}
 
-	// Test D: HaGeZi blacklisted domain -> rejected at CONNECT stage before upstream dial!
-	if _, err := studentClient.Get("https://blocked-by-hagezi.example/page"); err == nil {
-		t.Fatalf("expected error connecting to blacklisted domain")
+	// Test D: HaGeZi blacklisted domain -> returns HTTP 403 Material Design 3 Block Page
+	// with exact blacklist rule & source (ZERO upstream dial — blocked-by-hagezi.example doesn't exist!).
+	respBlk, err := studentClient.Get("https://blocked-by-hagezi.example/page")
+	if err != nil {
+		t.Fatalf("expected full Moderator block page over local TLS for blacklisted domain, got transport error: %v", err)
+	}
+	blkBody, _ := io.ReadAll(respBlk.Body)
+	_ = respBlk.Body.Close()
+	if respBlk.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for blacklisted domain, got %d", respBlk.StatusCode)
+	}
+	if respBlk.Header.Get("X-Moderator-Source") != "blacklist" || !strings.Contains(string(blkBody), "blocked-by-hagezi.example") || !strings.Contains(string(blkBody), "hagezi-pro") {
+		t.Fatalf("expected blacklist block reason in response, got source=%q body=%s", respBlk.Header.Get("X-Moderator-Source"), string(blkBody))
 	}
 }
 

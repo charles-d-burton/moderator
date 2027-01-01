@@ -164,6 +164,7 @@ func (s *Server) HandleDNS(w dns.ResponseWriter, r *dns.Msg) {
 		if cname, ok := rr.(*dns.CNAME); ok {
 			target := blocklist.NormalizeDomain(cname.Target)
 			if blocked, matched, src := s.lists.CheckBlacklist(target, ""); blocked {
+				s.lists.RecordDynamicBlock(domain, fmt.Sprintf("CNAME %s -> %s", target, matched), src, 5*time.Minute)
 				s.pushBlockedIPs(resp)
 				blockedResp := s.buildBlockedReply(r, q)
 				_ = w.WriteMsg(blockedResp)
@@ -222,14 +223,20 @@ func (s *Server) buildBlockedReply(r *dns.Msg, q dns.Question) *dns.Msg {
 		if q.Qtype == dns.TypeAAAA && parsed != nil {
 			v6 := parsed.To16()
 			if parsed.To4() != nil {
-				v6 = net.IPv6zero // Sinkhole AAAA to :: when IPv4 sinkhole is configured
+				if parsed.Equal(net.IPv4zero) {
+					v6 = net.IPv6zero // Explicit 0.0.0.0 sinkhole -> ::
+				} else {
+					// Routable non-local ULA block-page sinkhole IPv6 companion so IPv6
+					// browsers hit TPROXY :18080/:18443 and see the Moderator Block Page!
+					v6 = net.ParseIP("fd00:100:ffff::1")
+				}
 			}
 			m.Answer = append(m.Answer, &dns.AAAA{
 				Hdr: dns.RR_Header{
 					Name:   q.Name,
 					Rrtype: dns.TypeAAAA,
 					Class:  dns.ClassINET,
-					Ttl:    60,
+					Ttl:    30,
 				},
 				AAAA: v6,
 			})

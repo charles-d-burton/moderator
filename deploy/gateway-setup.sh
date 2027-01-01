@@ -105,6 +105,11 @@ ip -4 route replace local 0.0.0.0/0 dev lo table "${ROUTE_TABLE}"
 while ip -6 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null; do :; done
 ip -6 rule add pref 100 fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
 ip -6 route replace local ::/0 dev lo table "${ROUTE_TABLE}" 2>/dev/null || true
+# Blackhole non-web ports destined for Moderator's DNS block-page sinkhole IPs
+# (TCP/80, TCP/443, and UDP/443 are intercepted by TPROXY first so browsers show
+# the full Moderator Block Page with the exact blacklist reason!).
+ip -4 route replace blackhole 198.18.0.1/32 2>/dev/null || true
+ip -6 route replace blackhole fd00:100:ffff::1/128 2>/dev/null || true
 
 echo "[3/4] Configuring dual-stack nftables TPROXY delivery + WAN NAT masquerading..."
 nft delete table inet moderator 2>/dev/null || true

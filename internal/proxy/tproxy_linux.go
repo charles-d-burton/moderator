@@ -167,16 +167,23 @@ func (s *Server) handleTransparentHTTPSConn(conn net.Conn) {
 	}
 	domain := blocklist.NormalizeDomain(host)
 
-	// Stage 1: Blacklist fast-drop at SNI layer before MITM or upstream dial.
+	// Stage 1: Blacklist fast-path at SNI layer — NEVER dial the blacklisted upstream!
+	// Terminate TLS locally with the School Root CA and serve the full Moderator Block Page
+	// explaining the exact blacklist rule and feed/category.
 	if blocked, matched, src := s.lists.CheckBlacklist(domain, "https://"+domain+"/"); blocked {
-		s.engine.RecordAuditForStudent(context.Background(), clientIP, studentID, studentEmail, "TPROXY-TLS", domain, "https://"+domain+"/", policy.Result{
+		res := policy.Result{
 			Action:     policy.ActionBlock,
 			Source:     "blacklist",
 			Category:   src,
-			Reason:     fmt.Sprintf("Transparent TLS SNI blocked by blacklist %q (%s)", matched, src),
+			Reason:     fmt.Sprintf("Matched blacklist rule %q (%s)", matched, src),
 			Confidence: 1.0,
 			Scope:      "domain",
-		}, time.Since(start))
+		}
+		if err == nil {
+			s.serveBlacklistBlockTLS(replayConn, host, clientIP, studentID, studentEmail, res, start)
+		} else {
+			s.engine.RecordAuditForStudent(context.Background(), clientIP, studentID, studentEmail, "TPROXY-TLS", domain, "https://"+domain+"/", res, time.Since(start))
+		}
 		return
 	}
 
