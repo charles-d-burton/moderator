@@ -2,6 +2,7 @@
 bin/
 agent/bin/
 agent/dist/
+chromebook-extension/dist/
 *.exe
 *.test
 *.out

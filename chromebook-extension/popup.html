@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Moderator for Chromebooks</title>
+  <style>
+    :root {
+      --bg: #FFF8F5;
+      --surface: #FFFBF9;
+      --surface-high: #F4E7E1;
+      --text: #221A17;
+      --muted: #52443E;
+      --outline: #D6C3BB;
+      --primary: #A8431E;
+      --on-primary: #FFFFFF;
+      --ok-bg: #C5E7DA;
+      --ok-fg: #11382C;
+      --err-bg: #FFDAD6;
+      --err-fg: #410002;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #171210;
+        --surface: #211A17;
+        --surface-high: #312723;
+        --text: #F0DFD8;
+        --muted: #D6C3BB;
+        --outline: #52443E;
+        --primary: #FFB59A;
+        --on-primary: #5D1900;
+        --ok-bg: #0B4F3D;
+        --ok-fg: #C5E7DA;
+        --err-bg: #93000A;
+        --err-fg: #FFDAD6;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 340px;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+    }
+    .hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; }
+    .brand img { width: 26px; height: 26px; border-radius: 7px; }
+    .pill {
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .pill.ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .pill.err { background: var(--err-bg); color: var(--err-fg); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--outline);
+      border-radius: 16px;
+      padding: 11px 12px;
+      margin-bottom: 10px;
+    }
+    .kv { display: flex; justify-content: space-between; gap: 8px; margin: 4px 0; }
+    .kv span:first-child { color: var(--muted); }
+    .kv span:last-child { font-weight: 600; text-align: right; word-break: break-all; }
+    label { display: block; font-size: 11.5px; color: var(--muted); margin: 7px 0 3px; font-weight: 600; }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 10px;
+      border: 1px solid var(--outline);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+    .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+    button {
+      border: none;
+      border-radius: 999px;
+      padding: 7px 14px;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn { background: var(--primary); color: var(--on-primary); }
+    .btn-sec { background: var(--surface-high); color: var(--text); }
+    #msg { font-size: 11.5px; color: var(--muted); margin-top: 6px; min-height: 16px; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="brand"><img src="icons/icon48.png" alt=""> Moderator</div>
+    <span id="statusPill" class="pill err">Checking…</span>
+  </div>
+
+  <div class="card">
+    <div class="kv"><span>Policy Mode</span><span id="modeVal">—</span></div>
+    <div class="kv"><span>Student</span><span id="studentVal">—</span></div>
+    <div class="kv"><span>AI Engine</span><span id="aiVal">—</span></div>
+    <div class="kv"><span>Local Cache</span><span id="cacheVal">—</span></div>
+  </div>
+
+  <div class="card" id="settingsCard">
+    <label for="serverInput">Moderator Server URL</label>
+    <input id="serverInput" type="text" placeholder="http://mesick-server:9090">
+    <label for="tokenInput">Enrollment Token (optional)</label>
+    <input id="tokenInput" type="password" placeholder="leave blank if unset">
+    <label for="emailInput">Fallback Student Email (unmanaged dev)</label>
+    <input id="emailInput" type="text" placeholder="student@school.edu">
+    <label class="row" style="cursor:pointer;margin-top:8px">
+      <input id="failClosed" type="checkbox">
+      <span>Fail-closed if server is unreachable</span>
+    </label>
+    <div class="row">
+      <button class="btn" id="saveBtn">Save</button>
+      <button class="btn-sec" id="clearCacheBtn">Clear Cache</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

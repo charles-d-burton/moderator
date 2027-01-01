@@ -1,0 +1,22 @@
+{
+  "server_url": {
+    "Value": "https://moderator.yourschool.edu"
+  },
+  "enroll_token": {
+    "Value": "CHANGE_ME_TO_AGENTS_ENROLL_TOKEN"
+  },
+  "fail_closed": {
+    "Value": true
+  },
+  "interstitial_delay_ms": {
+    "Value": 350
+  },
+  "bypass_domains": {
+    "Value": [
+      "classroom.google.com",
+      "docs.google.com",
+      "drive.google.com",
+      "canvas.instructure.com"
+    ]
+  }
+}

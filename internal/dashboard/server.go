@@ -176,6 +176,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/reviews", s.handleCreateReview)
 	s.mux.HandleFunc("POST /api/agents/enroll", s.handleAgentEnroll)
 	s.mux.HandleFunc("POST /api/agents/heartbeat", s.handleAgentHeartbeat)
+	// Chromebook MV3 Extension API (GoGuardian-style zero-backhaul filtering).
+	s.mux.HandleFunc("OPTIONS /api/extension/{path...}", s.handleExtensionCORS)
+	s.mux.HandleFunc("GET /api/extension/status", s.handleExtensionStatus)
+	s.mux.HandleFunc("POST /api/extension/precheck", s.handleExtensionPreCheck)
+	s.mux.HandleFunc("POST /api/extension/evaluate", s.handleExtensionEvaluate)
 
 	// 2. Authenticated Teacher + Admin endpoints (data automatically scoped by role!).
 	s.mux.Handle("GET /api/agents", s.authMgr.RequireAuth(http.HandlerFunc(s.handleListAgents)))

@@ -1,4 +1,4 @@
-.PHONY: bpf build test clean
+.PHONY: bpf build test package-chromebook clean
 
 BPF_CLANG ?= clang
 BPF_ARCH_INC := -I/usr/include/$(shell uname -m)-linux-gnu
@@ -15,5 +15,9 @@ build: bpf
 test: bpf
 	go test -v -race ./...
 
+package-chromebook:
+	mkdir -p chromebook-extension/dist
+	cd chromebook-extension && zip -r dist/moderator-chromebook-extension.zip manifest.json managed_schema.json background.js content.js blocked.html blocked.js popup.html popup.js icons/
+
 clean:
-	rm -rf bin internal/ebpfctrl/moderator_bpfel.o
+	rm -rf bin internal/ebpfctrl/moderator_bpfel.o chromebook-extension/dist

@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "properties": {
+    "server_url": {
+      "title": "Moderator Server URL",
+      "description": "Base URL of your school district Moderator portal/API (e.g. https://moderator.yourschool.edu or http://mesick-server:9090).",
+      "type": "string"
+    },
+    "enroll_token": {
+      "title": "Enrollment Token",
+      "description": "Shared secret matching agents.enroll_token on your Moderator server (optional if unset on server).",
+      "type": "string"
+    },
+    "fail_closed": {
+      "title": "Fail Closed When Server Unreachable",
+      "description": "Block uncached pages if the Moderator server cannot be reached.",
+      "type": "boolean"
+    },
+    "interstitial_delay_ms": {
+      "title": "Inspecting Overlay Delay (ms)",
+      "description": "Grace period before displaying the 'Checking this page for class safety...' overlay (default 350).",
+      "type": "integer"
+    },
+    "bypass_domains": {
+      "title": "Local Bypass Domains",
+      "description": "Domains always allowed locally without contacting Moderator (e.g. Google SSO, school SIS/LMS).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "fallback_student_email": {
+      "title": "Fallback Student Email",
+      "description": "Optional fallback email if chrome.identity is unavailable (e.g. unmanaged dev testing).",
+      "type": "string"
+    }
+  }
+}
