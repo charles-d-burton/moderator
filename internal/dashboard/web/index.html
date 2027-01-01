@@ -57,15 +57,30 @@
   .btn.sec { background: #1e293b; color: var(--text); border: 1px solid #334155; }
   .btn.danger { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
   .btn.sm { padding: 0.28rem 0.6rem; font-size: 0.76rem; }
+  .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
   th, td { text-align: left; padding: 0.6rem 0.55rem; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; }
-  .pill { display: inline-block; padding: 0.15rem 0.52rem; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+  .pill { display: inline-block; padding: 0.15rem 0.52rem; border-radius: 999px; font-size: 0.72rem; font-weight: 700; white-space: nowrap; }
   .pill.allow { background: rgba(16,185,129,0.18); color: #6ee7b7; }
   .pill.block { background: rgba(239,68,68,0.18); color: #fca5a5; }
   .pill.pending { background: rgba(245,158,11,0.18); color: #fcd34d; }
   .pill.info { background: rgba(6,182,212,0.18); color: #67e8f9; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; word-break: break-all; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; overflow-wrap: anywhere; }
+  .nowrap { white-space: nowrap; }
+  .filter-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.6rem; margin-bottom: 0.95rem; }
+  .filter-bar select, .filter-bar input { width: 100%; min-width: 0; }
+  .audit-table { min-width: 900px; }
+  .audit-table .url-cell { max-width: 280px; }
+  .audit-table .url-clamp {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; overflow-wrap: anywhere; line-height: 1.35;
+  }
+  .audit-table .reason-cell { min-width: 200px; max-width: 340px; overflow-wrap: break-word; line-height: 1.35; }
+  .actions-cell { display: flex; gap: 0.35rem; flex-wrap: nowrap; white-space: nowrap; }
+  .field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.75rem; margin-bottom: 0.85rem; }
+  .field-grid label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: var(--muted); }
+  .field-grid input, .field-grid select { width: 100%; min-width: 0; }
   .cat-header {
     display: flex; align-items: center; justify-content: space-between;
     background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px;
@@ -147,10 +162,12 @@
         <button class="btn sec" onclick="createClassroom()">+ Add Classroom</button>
       </div>
 
+      <div class="table-wrap">
       <table>
         <thead><tr><th>Classroom</th><th>Section</th><th>Source</th><th>Students</th><th>Action</th></tr></thead>
         <tbody id="classroomsBody"></tbody>
       </table>
+      </div>
     </div>
 
     <div class="card">
@@ -162,10 +179,12 @@
         <input id="stuIP" type="text" placeholder="Device IP (e.g. 10.0.1.42)">
         <button class="btn" onclick="addStudent()">Enroll / Bind IP</button>
       </div>
+      <div class="table-wrap">
       <table>
         <thead><tr><th>Name</th><th>Email</th><th>Device IP</th><th>Activity</th><th class="admin-only">Pre-Configured Installer</th></tr></thead>
         <tbody id="studentsBody"></tbody>
       </table>
+      </div>
     </div>
   </section>
 
@@ -176,41 +195,47 @@
         <h2 style="margin:0">Student Review Requests</h2>
         <button class="btn sec sm" onclick="loadReviews()">Refresh</button>
       </div>
+      <div class="table-wrap">
       <table>
         <thead><tr><th>Time</th><th>Student</th><th>URL</th><th>Student Note</th><th>Status</th><th>Action</th></tr></thead>
         <tbody id="reviewsBody"></tbody>
       </table>
+      </div>
     </div>
   </section>
 
   <!-- AUDIT / STUDENT ACTIVITY -->
   <section id="tab-audit" class="tab">
     <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:0.9rem">
+      <div class="row" style="justify-content:space-between;margin-bottom:0.75rem">
         <h2 style="margin:0">Student Browsing &amp; Inspection Activity</h2>
-        <div class="row">
-          <select id="auditStudent" onchange="loadAudit()"><option value="">All Visible Students</option></select>
-          <select id="auditAction" onchange="loadAudit()">
-            <option value="">All Actions</option>
-            <option value="block">Blocked</option>
-            <option value="allow">Allowed</option>
-          </select>
-          <select id="auditSource" onchange="loadAudit()">
-            <option value="">All Sources</option>
-            <option value="ai">AI Agent</option>
-            <option value="blacklist">Blacklist</option>
-            <option value="dns_blacklist">DNS Blacklist</option>
-            <option value="whitelist">Whitelist</option>
-            <option value="tls_verify_failed">TLS Cert Error</option>
-            <option value="tls_pinning">Cert Pinning</option>
-          </select>
-          <input id="auditQuery" type="text" placeholder="Search domain, student, reason..." oninput="loadAudit()">
-        </div>
+        <button class="btn sec sm" onclick="loadAudit()">Refresh</button>
       </div>
-      <table>
+      <div class="filter-bar">
+        <select id="auditStudent" onchange="loadAudit()"><option value="">All Visible Students</option></select>
+        <select id="auditAction" onchange="loadAudit()">
+          <option value="">All Actions</option>
+          <option value="block">Blocked</option>
+          <option value="allow">Allowed</option>
+        </select>
+        <select id="auditSource" onchange="loadAudit()">
+          <option value="">All Sources</option>
+          <option value="ai">AI Agent</option>
+          <option value="cache">Remembered Verdict</option>
+          <option value="blacklist">Blacklist</option>
+          <option value="dns_blacklist">DNS Blacklist</option>
+          <option value="whitelist">Whitelist</option>
+          <option value="tls_verify_failed">TLS Cert Error</option>
+          <option value="tls_pinning">Cert Pinning</option>
+        </select>
+        <input id="auditQuery" type="text" placeholder="Search domain, student, reason..." oninput="loadAudit()">
+      </div>
+      <div class="table-wrap">
+      <table class="audit-table">
         <thead><tr><th>Time</th><th>Student / IP</th><th>Decision</th><th>Source</th><th>URL</th><th>Reason</th><th>Override</th></tr></thead>
         <tbody id="auditBody"></tbody>
       </table>
+      </div>
     </div>
   </section>
 
@@ -231,10 +256,12 @@
     </div>
     <div class="card">
       <h2>Active Global Rules</h2>
+      <div class="table-wrap">
       <table>
         <thead><tr><th>List</th><th>Pattern</th><th>Match</th><th>Notes</th><th class="admin-only">Action</th></tr></thead>
         <tbody id="rulesBody"></tbody>
       </table>
+      </div>
     </div>
   </section>
 
@@ -287,20 +314,25 @@
     </div>
     <div class="card">
       <h2>Portal Users (Local + Okta / Entra ID / Google Workspace / OIDC)</h2>
+      <div class="table-wrap">
       <table>
         <thead><tr><th>Email</th><th>Name</th><th>Role</th><th>Auth Provider</th><th>Action</th></tr></thead>
         <tbody id="usersBody"></tbody>
       </table>
+      </div>
     </div>
   </section>
 
   <!-- AI & CA SETUP (ADMIN) -->
   <section id="tab-settings" class="tab">
     <div class="card">
-      <h2>Configurable AI Inspection Agent</h2>
-      <div class="row" style="margin-bottom:0.75rem">
+      <div class="row" style="justify-content:space-between;margin-bottom:0.75rem">
+        <h2 style="margin:0">Configurable AI Inspection Agent</h2>
+        <span id="aiActiveBadge" class="pill info">Loading...</span>
+      </div>
+      <div class="field-grid">
         <label>Provider
-          <select id="aiProvider">
+          <select id="aiProvider" onchange="onAIProviderChange()">
             <option value="heuristic">Heuristic (Offline)</option>
             <option value="ollama">Ollama (Local On-Prem)</option>
             <option value="openai">OpenAI / Compatible (vLLM/Groq)</option>
@@ -308,15 +340,16 @@
             <option value="gemini">Google Gemini</option>
           </select>
         </label>
-        <label>Model <input id="aiModel" type="text" placeholder="llama3.2 / gpt-4o-mini"></label>
-        <label>Endpoint <input id="aiEndpoint" type="text" placeholder="http://127.0.0.1:11434"></label>
+        <label>Model <input id="aiModel" type="text" placeholder="llama3.2 / gpt-4o-mini / gemini-2.5-flash"></label>
+        <label>Endpoint <input id="aiEndpoint" type="text" placeholder="Optional (e.g. http://127.0.0.1:11434)"></label>
         <label>Grade Level <input id="aiGrade" type="text" placeholder="K-12"></label>
-        <label>API Key <input id="aiKey" type="password" placeholder="leave blank to keep"></label>
+        <label><span id="aiKeyLabel">API Key</span> <input id="aiKey" type="password" placeholder="leave blank to keep"></label>
       </div>
       <textarea id="aiPrompt" placeholder="Additional district policy instructions..."></textarea>
       <div class="row" style="margin-top:0.75rem">
         <button class="btn" onclick="saveAI()">Save AI Settings</button>
-        <span id="aiStatus" style="color:var(--emerald)"></span>
+        <button class="btn sec" onclick="testAI()">Test AI Now</button>
+        <span id="aiStatus" style="color:var(--emerald);font-size:0.86rem"></span>
       </div>
     </div>
 
@@ -545,18 +578,26 @@ async function loadAudit() {
   const rows = await api(`/api/audit?student_id=${encodeURIComponent(stu)}&action=${encodeURIComponent(a)}&source=${encodeURIComponent(s)}&q=${encodeURIComponent(q)}&limit=100`);
   document.getElementById("auditBody").innerHTML = rows.length ? rows.map(e => `
     <tr>
-      <td>${new Date(e.timestamp).toLocaleTimeString()}</td>
+      <td class="nowrap">${new Date(e.timestamp).toLocaleTimeString()}</td>
       <td class="mono">${esc(e.student_email || e.client_ip)}</td>
-      <td><span class="pill ${e.action === 'allow' ? 'allow' : 'block'}">${esc(e.action)}</span></td>
-      <td><span class="pill info">${esc(e.source)}</span></td>
-      <td class="mono">${esc(e.url)}</td>
-      <td>${esc(e.reason)} <span style="color:var(--muted)">(${e.latency_ms}ms)</span></td>
-      <td>
-        <button class="btn sm" onclick="overrideVerdict('${esc(e.url)}','${esc(e.domain)}','allow')">Allow Page</button>
-        <button class="btn danger sm" onclick="overrideVerdict('${esc(e.url)}','${esc(e.domain)}','block')">Block</button>
+      <td class="nowrap"><span class="pill ${e.action === 'allow' ? 'allow' : 'block'}">${esc(e.action)}</span></td>
+      <td class="nowrap"><span class="pill info">${esc(e.source)}</span></td>
+      <td class="mono url-cell" title="${esc(e.url)}"><div class="url-clamp">${esc(e.url)}</div></td>
+      <td class="reason-cell">${esc(e.reason)} <span style="color:var(--muted)" class="nowrap">(${e.latency_ms}ms)</span></td>
+      <td class="nowrap">
+        <div class="actions-cell">
+          <button class="btn sm" data-override="allow" data-url="${esc(e.url)}" data-domain="${esc(e.domain)}">Allow</button>
+          <button class="btn danger sm" data-override="block" data-url="${esc(e.url)}" data-domain="${esc(e.domain)}">Block</button>
+        </div>
       </td>
     </tr>`).join("") : `<tr><td colspan="7" style="color:var(--muted)">No activity entries match.</td></tr>`;
 }
+
+document.getElementById("auditBody").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-override]");
+  if (!btn) return;
+  overrideVerdict(btn.dataset.url, btn.dataset.domain, btn.dataset.override);
+});
 
 async function overrideVerdict(url, domain, action) {
   await api("/api/verdicts/override", {
@@ -625,6 +666,7 @@ async function loadFeeds() {
           <button class="btn sec sm" onclick="toggleCategory('${esc(cat)}', ${!allOn})">${allOn ? 'Disable Category' : 'Enable Category'}</button>
         </div>
       </div>
+      <div class="table-wrap">
       <table>
         <thead><tr><th>Enabled</th><th>Feed</th><th>Domains</th><th>Last Auto-Update</th><th>Status</th></tr></thead>
         <tbody>
@@ -642,7 +684,8 @@ async function loadFeeds() {
               <td>${f.last_error ? `<span class="pill block">${esc(f.last_error)}</span>` : `<span class="pill allow">OK</span>`}</td>
             </tr>`).join("")}
         </tbody>
-      </table>`;
+      </table>
+      </div>`;
   }).join("");
   document.getElementById("feedsCatalog").innerHTML = html;
 }
@@ -717,6 +760,24 @@ async function deleteUser(id) {
   loadUsers();
 }
 
+const AI_DEFAULT_MODELS = {
+  heuristic: "offline",
+  ollama: "llama3.2",
+  openai: "gpt-4o-mini",
+  anthropic: "claude-3-5-haiku-latest",
+  gemini: "gemini-2.5-flash"
+};
+
+function onAIProviderChange() {
+  const prov = document.getElementById("aiProvider").value;
+  const modelEl = document.getElementById("aiModel");
+  const cur = modelEl.value.trim();
+  const isDefault = cur === "" || Object.values(AI_DEFAULT_MODELS).includes(cur);
+  if (isDefault) {
+    modelEl.value = AI_DEFAULT_MODELS[prov] || "";
+  }
+}
+
 async function loadAI() {
   const d = await api("/api/ai/config");
   const c = d.config;
@@ -725,10 +786,13 @@ async function loadAI() {
   document.getElementById("aiEndpoint").value = c.endpoint || "";
   document.getElementById("aiGrade").value = c.grade_level || "K-12";
   document.getElementById("aiPrompt").value = c.custom_prompt || "";
+  document.getElementById("aiActiveBadge").textContent = "Active: " + (d.active_name || c.provider);
+  document.getElementById("aiKeyLabel").textContent = d.has_api_key ? "API Key (saved)" : "API Key";
 }
 
 async function saveAI() {
   const st = document.getElementById("aiStatus");
+  st.style.color = "var(--emerald)";
   st.textContent = "Saving...";
   try {
     const res = await api("/api/ai/config", {
@@ -743,10 +807,29 @@ async function saveAI() {
       })
     });
     document.getElementById("aiKey").value = "";
+    if (res.model) document.getElementById("aiModel").value = res.model;
+    document.getElementById("aiActiveBadge").textContent = "Active: " + res.active_name;
+    document.getElementById("aiKeyLabel").textContent = res.has_api_key ? "API Key (saved)" : "API Key";
     st.textContent = "Saved! Active inspector: " + res.active_name;
     loadOverview();
   } catch (err) {
+    st.style.color = "var(--red)";
     st.textContent = "Error: " + err.message;
+  }
+}
+
+async function testAI() {
+  const st = document.getElementById("aiStatus");
+  st.style.color = "var(--muted)";
+  st.textContent = "Running test inspection...";
+  try {
+    const res = await api("/api/ai/test", {method: "POST"});
+    const dec = res.decision;
+    st.style.color = "var(--emerald)";
+    st.textContent = `${res.provider} responded in ${res.latency_ms}ms → ${dec.allow ? "ALLOW" : "BLOCK"} (${dec.category}, conf ${dec.confidence}): ${dec.reason}`;
+  } catch (err) {
+    st.style.color = "var(--red)";
+    st.textContent = "AI test failed: " + err.message;
   }
 }
 

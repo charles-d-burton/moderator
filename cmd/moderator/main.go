@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"log/slog"
 	"os"
@@ -121,7 +122,15 @@ func main() {
 		logger.Warn("failed loading cached feeds", "err", err)
 	}
 
-	// 6. Initialize Configurable AI Inspector
+	// 6. Initialize Configurable AI Inspector (restore portal-saved AI config if present)
+	if *aiProvider == "" && *aiModel == "" {
+		if savedJSON, err := st.GetSetting(ctx, "ai_config"); err == nil && savedJSON != "" {
+			var saved config.AIConfig
+			if jerr := json.Unmarshal([]byte(savedJSON), &saved); jerr == nil && saved.Provider != "" {
+				cfg.AI = saved
+			}
+		}
+	}
 	inspector, err := ai.NewConfigurableInspector(cfg.AI)
 	if err != nil {
 		logger.Error("failed initializing AI inspector", "err", err)

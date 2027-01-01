@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -173,6 +174,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/feeds/sync", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleSyncFeeds)))
 	s.mux.Handle("GET /api/ai/config", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleGetAIConfig)))
 	s.mux.Handle("PUT /api/ai/config", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleUpdateAIConfig)))
+	s.mux.Handle("POST /api/ai/test", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleTestAI)))
 	s.mux.Handle("GET /api/users", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleListUsers)))
 	s.mux.Handle("POST /api/users", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleCreateUser)))
 	s.mux.Handle("DELETE /api/users/{id}", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleDeleteUser)))
@@ -1069,6 +1071,7 @@ func (s *Server) handleGetAIConfig(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 	cur := s.inspector.Config()
+	prevProvider := strings.ToLower(strings.TrimSpace(cur.Provider))
 	var body struct {
 		Provider     string `json:"provider"`
 		Model        string `json:"model"`
@@ -1082,17 +1085,37 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Provider != "" {
-		cur.Provider = body.Provider
+		cur.Provider = strings.ToLower(strings.TrimSpace(body.Provider))
 	}
-	if body.Model != "" {
-		cur.Model = body.Model
+	model := strings.TrimSpace(body.Model)
+	// Avoid carrying the offline heuristic sentinel model onto a real LLM provider.
+	if cur.Provider != "heuristic" && (model == "" || strings.EqualFold(model, "offline")) {
+		model = defaultModelForProvider(cur.Provider)
 	}
-	cur.Endpoint = body.Endpoint
+	if cur.Provider == "heuristic" && model == "" {
+		model = "offline"
+	}
+	cur.Model = model
+	cur.Endpoint = strings.TrimSpace(body.Endpoint)
 	if body.APIKey != "" {
-		cur.APIKey = body.APIKey
+		cur.APIKey = strings.TrimSpace(body.APIKey)
+	}
+	if cur.APIKey == "" {
+		switch cur.Provider {
+		case "openai":
+			cur.APIKey = os.Getenv("OPENAI_API_KEY")
+		case "anthropic":
+			cur.APIKey = os.Getenv("ANTHROPIC_API_KEY")
+		case "gemini":
+			cur.APIKey = os.Getenv("GEMINI_API_KEY")
+		}
+	}
+	if (cur.Provider == "anthropic" || cur.Provider == "gemini") && cur.APIKey == "" {
+		writeErr(w, http.StatusBadRequest, cur.Provider+" requires an API key")
+		return
 	}
 	if body.GradeLevel != "" {
-		cur.GradeLevel = body.GradeLevel
+		cur.GradeLevel = strings.TrimSpace(body.GradeLevel)
 	}
 	cur.CustomPrompt = body.CustomPrompt
 
@@ -1100,10 +1123,64 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Persist AI configuration in SQLite so portal changes survive restarts.
+	if raw, err := json.Marshal(cur); err == nil {
+		_ = s.store.SetSetting(r.Context(), "ai_config", string(raw))
+	}
+	if cur.Provider != prevProvider {
+		s.engine.InvalidateCache("")
+	}
+	s.logger.Info("AI inspector updated via portal",
+		"provider", s.inspector.Name(),
+		"endpoint", cur.Endpoint,
+		"grade_level", cur.GradeLevel,
+	)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"active_name": s.inspector.Name(),
+		"model":       cur.Model,
 		"grade_level": cur.GradeLevel,
+		"has_api_key": cur.APIKey != "",
 	})
+}
+
+func (s *Server) handleTestAI(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	dec, err := s.inspector.Inspect(ctx, ai.PageSnapshot{
+		URL:             "https://science.example.org/biology/photosynthesis",
+		Domain:          "science.example.org",
+		Title:           "Photosynthesis Overview — High School Biology Reference",
+		MetaDescription: "How plants convert light energy into chemical energy.",
+		Headings:        []string{"Photosynthesis", "Light-Dependent Reactions", "Calvin Cycle"},
+		TextExcerpt:     "Photosynthesis is the biological process used by plants and algae to convert light energy into chemical energy stored in glucose.",
+		ContentType:     "text/html",
+		StatusCode:      200,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider":   s.inspector.Name(),
+		"decision":   dec,
+		"latency_ms": time.Since(start).Milliseconds(),
+	})
+}
+
+func defaultModelForProvider(provider string) string {
+	switch provider {
+	case "openai":
+		return "gpt-4o-mini"
+	case "anthropic":
+		return "claude-3-5-haiku-latest"
+	case "gemini":
+		return "gemini-2.5-flash"
+	case "ollama":
+		return "llama3.2"
+	default:
+		return "offline"
+	}
 }
 
 func (s *Server) handleSimulateURL(w http.ResponseWriter, r *http.Request) {

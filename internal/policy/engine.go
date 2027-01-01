@@ -383,6 +383,16 @@ func (e *Engine) runAIEvaluation(ctx context.Context, urlKey string, page ai.Pag
 		e.Counters.AIBlocked.Add(1)
 	}
 
+	e.logger.Info("AI inspected page",
+		"provider", e.inspector.Name(),
+		"action", string(action),
+		"domain", domain,
+		"url", page.URL,
+		"category", dec.Category,
+		"confidence", dec.Confidence,
+		"reason", reason,
+	)
+
 	mixed := e.IsMixedContentDomain(domain)
 	scope := dec.Scope
 	// Mixed platforms (YouTube, Reddit, Medium, etc.) NEVER remember domain-wide verdicts.
