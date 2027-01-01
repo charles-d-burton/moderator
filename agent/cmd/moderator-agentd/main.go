@@ -120,6 +120,17 @@ func main() {
 		s := baseSnap(statusipc.StateInactive, "Unconfigured", "Missing gateway config or enrollment token")
 		s.LastError = "Set portal_url + enroll_token or enroll via --enroll-url"
 		ipcSrv.Update(s)
+	} else if cfg.AutoInstallCA {
+		// Ensure browser trust stores (Firefox policy / Chrome NSS) stay synced even after restarts.
+		for _, p := range []string{
+			filepath.Join(cfg.DataDir, "moderator-ca.crt"),
+			"/usr/local/share/ca-certificates/moderator-ca.crt",
+		} {
+			if pemBytes, rerr := os.ReadFile(p); rerr == nil && len(pemBytes) > 0 {
+				_ = cainstall.InstallRootCA(cfg.DataDir, pemBytes)
+				break
+			}
+		}
 	}
 
 	// Start virtual TUN WireGuard interface and configure split-default OS routes.
