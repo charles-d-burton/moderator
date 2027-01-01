@@ -326,6 +326,14 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Whitelisted & domain-remembered sites skip TLS MITM completely (zero interception!).
+	if ok, res := s.engine.CheckDomainPassthrough(r.Context(), domain); ok {
+		s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, "TLS-PASSTHROUGH", domain, "https://"+domain+"/", res, time.Since(start))
+		s.tunnelRaw(clientConn, targetAddr)
+		return
+	}
+
+	// Stage 4 required (uncategorized, mixed-content, or URL-prefix rules):
 	// Perform strict far-end TLS 1.3 verification + cert mirroring + streaming MITM.
 	s.serveMITMConn(clientConn, host, targetAddr, clientIP, studentID, studentEmail)
 }

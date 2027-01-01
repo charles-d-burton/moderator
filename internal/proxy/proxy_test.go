@@ -248,3 +248,58 @@ func TestStudentInspectingInterstitialAndSingleTokenCoalescing(t *testing.T) {
 		t.Fatalf("expected exactly 1 AI call across interstitial + refreshes + cache hit, got %d", calls)
 	}
 }
+
+func TestWhitelistedDomainSkipsTLSMITM(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "direct origin TLS")
+	}))
+	defer origin.Close()
+
+	originPool := x509.NewCertPool()
+	originPool.AddCert(origin.Certificate())
+
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	schoolCA, _ := ca.LoadOrCreate(config.CAConfig{Organization: "School District CA"})
+	lists := blocklist.NewManager(config.BlocklistConfig{}, st, nil)
+
+	// Whitelist 127.0.0.1 (the test origin host) so it should skip TLS MITM completely.
+	_, _ = st.AddRule(context.Background(), store.Rule{
+		ListType:  store.ListWhitelist,
+		Pattern:   "127.0.0.1",
+		MatchType: store.MatchDomain,
+	})
+	_ = lists.ReloadRules(context.Background())
+
+	aiCfg := config.AIConfig{Provider: "heuristic"}
+	ins, _ := ai.NewConfigurableInspector(aiCfg)
+	eng := policy.NewEngine(config.Default().Policy, aiCfg, st, lists, ins, nil)
+	proxyCfg := config.Default().Proxy
+	proxyCfg.ExplicitAddr = ""
+	proxySrv := NewServer(proxyCfg, aiCfg, schoolCA, lists, eng, nil)
+	proxyHTTP := httptest.NewServer(proxySrv)
+	defer proxyHTTP.Close()
+
+	proxyURL, _ := url.Parse(proxyHTTP.URL)
+	// Client trusts ONLY the real origin cert (NOT the School Root CA!).
+	// If Moderator tried to MITM, this TLS handshake would fail.
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: originPool},
+		},
+	}
+
+	resp, err := client.Get(origin.URL + "/page")
+	if err != nil {
+		t.Fatalf("expected whitelisted domain to pass end-to-end TLS untouched (no MITM), got error: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "direct origin TLS" {
+		t.Fatalf("unexpected body: %q", string(body))
+	}
+	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 || !resp.TLS.PeerCertificates[0].Equal(origin.Certificate()) {
+		t.Fatalf("expected original far-end TLS certificate untouched, got MITM cert")
+	}
+}

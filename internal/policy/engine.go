@@ -332,6 +332,60 @@ func (e *Engine) PreCheck(ctx context.Context, domain, rawURL string) Result {
 	}
 }
 
+// CheckDomainPassthrough reports whether a TLS connection to domain can skip
+// TLS MITM completely and be spliced end-to-end untouched.
+// It returns true ONLY when:
+//   - domain is NOT blacklisted and has NO URL-prefix blacklist rules requiring path inspection, AND
+//   - domain is either on the domain-level Whitelist OR has an active domain-wide remembered
+//     allow verdict (never for mixed-content platforms like YouTube or Reddit).
+func (e *Engine) CheckDomainPassthrough(ctx context.Context, domain string) (bool, Result) {
+	domain = blocklist.NormalizeDomain(domain)
+	if domain == "" {
+		return false, Result{}
+	}
+	if blocked, _, _ := e.lists.CheckBlacklist(domain, "https://"+domain+"/"); blocked {
+		return false, Result{}
+	}
+	if e.lists.HasBlacklistPrefixForDomain(domain) {
+		return false, Result{}
+	}
+	if allowed, matched := e.lists.CheckDomainWhitelist(domain); allowed {
+		e.Counters.Evaluations.Add(1)
+		e.Counters.WhitelistHit.Add(1)
+		return true, Result{
+			Action:     ActionAllow,
+			Source:     "whitelist",
+			Category:   "whitelist",
+			Reason:     fmt.Sprintf("Whitelisted domain %q — direct TLS passthrough (no MITM)", matched),
+			Confidence: 1.0,
+			Scope:      "domain",
+			URLKey:     "domain:" + domain,
+		}
+	}
+	if e.IsMixedContentDomain(domain) {
+		return false, Result{}
+	}
+	domainKey := "domain:" + domain
+	if v := e.lookupVerdict(ctx, domainKey); v != nil && v.Scope == "domain" && v.Action == string(ActionAllow) {
+		e.Counters.Evaluations.Add(1)
+		e.Counters.SavedAICalls.Add(1)
+		src := "cache"
+		if v.Source == "teacher_override" {
+			src = "teacher_override"
+		}
+		return true, Result{
+			Action:     ActionAllow,
+			Source:     src,
+			Category:   v.Category,
+			Reason:     v.Reason + " — direct TLS passthrough (no MITM)",
+			Confidence: v.Confidence,
+			Scope:      "domain",
+			URLKey:     domainKey,
+		}
+	}
+	return false, Result{}
+}
+
 // IsURLAllowedCached checks whether a Referer URL is whitelisted or has a cached allow verdict.
 func (e *Engine) IsURLAllowedCached(ctx context.Context, rawURL string) bool {
 	u, err := url.Parse(rawURL)

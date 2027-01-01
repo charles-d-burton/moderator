@@ -15,48 +15,91 @@ var blockPageTmpl = template.Must(template.New("block").Parse(`<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Access Restricted — Moderator</title>
 <style>
-  :root { color-scheme: dark; }
+  /* Material Design 3 — Terracotta Copper & Deep Juniper */
+  :root {
+    color-scheme: light dark;
+    --md-primary: #9A4522;
+    --md-on-primary: #FFFFFF;
+    --md-secondary: #2F6652;
+    --md-error-container: #FFDAD6;
+    --md-on-error-container: #410002;
+    --md-surface: #FBF8F3;
+    --md-card: #FFFFFF;
+    --md-container: #F5F1EA;
+    --md-on-surface: #1E1B18;
+    --md-on-variant: #52443D;
+    --md-outline: #84746C;
+    --md-outline-variant: #D6C3B9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --md-primary: #FFB599;
+      --md-on-primary: #5B1B00;
+      --md-secondary: #97D3BA;
+      --md-error-container: #93000A;
+      --md-on-error-container: #FFDAD6;
+      --md-surface: #161311;
+      --md-card: #1F1B18;
+      --md-container: #24201C;
+      --md-on-surface: #EAE1DA;
+      --md-on-variant: #D6C3B9;
+      --md-outline: #9F8E84;
+      --md-outline-variant: #52443D;
+    }
+  }
+  * { box-sizing: border-box; }
   body {
-    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: #0b1120; color: #e2e8f0; min-height: 100vh;
+    margin: 0;
+    font-family: "Roboto", "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--md-surface);
+    color: var(--md-on-surface);
+    min-height: 100vh;
     display: flex; align-items: center; justify-content: center; padding: 1.5rem;
   }
   .card {
-    max-width: 600px; width: 100%; background: #111827;
-    border: 1px solid #1e293b; border-radius: 16px; padding: 2rem;
-    box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+    max-width: 600px; width: 100%;
+    background: var(--md-card);
+    border: 1px solid var(--md-outline-variant);
+    border-radius: 28px;
+    padding: 2.2rem 2rem;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.12);
   }
   .badge {
-    display: inline-block; padding: 0.25rem 0.75rem; border-radius: 999px;
-    background: rgba(239,68,68,0.15); color: #fca5a5; border: 1px solid rgba(239,68,68,0.35);
-    font-size: 0.8rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
+    display: inline-flex; align-items: center;
+    padding: 0.28rem 0.85rem; border-radius: 9999px;
+    background: var(--md-error-container); color: var(--md-on-error-container);
+    font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
   }
-  h1 { margin: 0.9rem 0 0.5rem; font-size: 1.5rem; color: #f8fafc; }
-  p { color: #94a3b8; line-height: 1.5; }
+  h1 { margin: 1rem 0 0.5rem; font-size: 1.55rem; font-weight: 600; letter-spacing: -0.015em; }
+  p { color: var(--md-on-variant); line-height: 1.55; margin-top: 0; }
   .meta {
-    background: #0f172a; border: 1px solid #1e293b; border-radius: 10px;
-    padding: 1rem; margin: 1.25rem 0; font-size: 0.9rem;
+    background: var(--md-container);
+    border-radius: 16px;
+    padding: 1.05rem 1.15rem; margin: 1.25rem 0; font-size: 0.9rem;
   }
-  .meta div { margin: 0.35rem 0; word-break: break-all; }
-  .meta strong { color: #cbd5e1; }
-  form { margin-top: 1.25rem; display: flex; flex-direction: column; gap: 0.75rem; }
+  .meta div { margin: 0.4rem 0; overflow-wrap: anywhere; line-height: 1.45; }
+  .meta strong { color: var(--md-on-surface); }
+  form { margin-top: 1.3rem; display: flex; flex-direction: column; gap: 0.8rem; }
+  label { font-size: 0.88rem; color: var(--md-on-variant); font-weight: 500; }
   textarea {
-    background: #0f172a; color: #f8fafc; border: 1px solid #334155;
-    border-radius: 8px; padding: 0.75rem; font-family: inherit; font-size: 0.9rem;
-    resize: vertical; min-height: 70px;
+    background: var(--md-container); color: var(--md-on-surface);
+    border: 1px solid var(--md-outline); border-radius: 12px;
+    padding: 0.75rem 0.9rem; font-family: inherit; font-size: 0.92rem;
+    resize: vertical; min-height: 76px;
   }
+  textarea:focus { outline: none; border-color: var(--md-primary); }
   button {
-    background: linear-gradient(135deg, #06b6d4, #10b981); color: #042f2e;
-    border: none; border-radius: 8px; padding: 0.75rem 1.25rem;
-    font-weight: 700; font-size: 0.95rem; cursor: pointer;
+    background: var(--md-primary); color: var(--md-on-primary);
+    border: none; border-radius: 9999px; min-height: 44px; padding: 0.75rem 1.4rem;
+    font-weight: 600; font-size: 0.95rem; cursor: pointer; align-self: flex-start;
   }
-  button:hover { filter: brightness(1.08); }
-  #status { font-size: 0.9rem; margin-top: 0.5rem; color: #34d399; }
+  button:hover { filter: brightness(1.06); }
+  #status { font-size: 0.9rem; margin-top: 0.35rem; color: var(--md-secondary); font-weight: 500; }
 </style>
 </head>
 <body>
   <div class="card">
-    <span class="badge">Moderator • {{.Source}}</span>
+    <span class="badge">Moderator &bull; {{.Source}}</span>
     <h1>This page is currently restricted</h1>
     <p>Our school network filter evaluated this page and determined it is not currently permitted for student access.</p>
     <div class="meta">

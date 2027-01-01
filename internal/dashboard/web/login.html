@@ -6,45 +6,119 @@
 <title>Sign In — Moderator School Portal</title>
 <link rel="icon" type="image/png" href="/logo.png">
 <style>
-  :root { color-scheme: dark; }
+  /* Material Design 3 — Terracotta Copper & Deep Juniper */
+  :root {
+    color-scheme: light;
+    --md-sys-color-primary: #9A4522;
+    --md-sys-color-on-primary: #FFFFFF;
+    --md-sys-color-primary-container: #FFDBCE;
+    --md-sys-color-secondary-container: #B3EFD5;
+    --md-sys-color-on-secondary-container: #002116;
+    --md-sys-color-error: #BA1A1A;
+    --md-sys-color-surface: #FBF8F3;
+    --md-sys-color-surface-container-lowest: #FFFFFF;
+    --md-sys-color-surface-container-low: #F5F1EA;
+    --md-sys-color-on-surface: #1E1B18;
+    --md-sys-color-on-surface-variant: #52443D;
+    --md-sys-color-outline: #84746C;
+    --md-sys-color-outline-variant: #D6C3B9;
+    --md-sys-shadow: rgba(30, 27, 24, 0.10);
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --md-sys-color-primary: #FFB599;
+    --md-sys-color-on-primary: #5B1B00;
+    --md-sys-color-primary-container: #7C2E0C;
+    --md-sys-color-secondary-container: #144E3C;
+    --md-sys-color-on-secondary-container: #B3EFD5;
+    --md-sys-color-error: #FFB4AB;
+    --md-sys-color-surface: #161311;
+    --md-sys-color-surface-container-lowest: #1F1B18;
+    --md-sys-color-surface-container-low: #24201C;
+    --md-sys-color-on-surface: #EAE1DA;
+    --md-sys-color-on-surface-variant: #D6C3B9;
+    --md-sys-color-outline: #9F8E84;
+    --md-sys-color-outline-variant: #52443D;
+    --md-sys-shadow: rgba(0, 0, 0, 0.45);
+  }
   * { box-sizing: border-box; }
   body {
-    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: radial-gradient(circle at top, #13223a 0%, #0b1120 65%);
-    color: #e2e8f0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem;
+    margin: 0;
+    font-family: "Roboto", "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: radial-gradient(circle at top right, color-mix(in srgb, var(--md-sys-color-primary-container) 45%, var(--md-sys-color-surface)), var(--md-sys-color-surface) 60%);
+    color: var(--md-sys-color-on-surface);
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem;
   }
   .card {
-    width: 100%; max-width: 420px; background: #111827; border: 1px solid #1e293b;
-    border-radius: 16px; padding: 2rem; box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+    width: 100%;
+    max-width: 430px;
+    background: var(--md-sys-color-surface-container-lowest);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    border-radius: 28px;
+    padding: 2.25rem 2rem;
+    box-shadow: 0 12px 40px var(--md-sys-shadow);
   }
-  .head { text-align: center; margin-bottom: 1.5rem; }
-  .head img { width: 68px; height: 68px; border-radius: 14px; margin-bottom: 0.6rem; }
-  .head h1 { margin: 0; font-size: 1.4rem; }
-  .head p { margin: 0.3rem 0 0; color: #94a3b8; font-size: 0.9rem; }
-  .sso-list { display: flex; flex-direction: column; gap: 0.6rem; margin-bottom: 1.25rem; }
+  .head { text-align: center; margin-bottom: 1.6rem; }
+  .head img { width: 68px; height: 68px; border-radius: 16px; margin-bottom: 0.7rem; }
+  .head h1 { margin: 0; font-size: 1.5rem; font-weight: 600; letter-spacing: -0.015em; }
+  .head p { margin: 0.35rem 0 0; color: var(--md-sys-color-on-surface-variant); font-size: 0.9rem; }
+  .sso-list { display: flex; flex-direction: column; gap: 0.65rem; margin-bottom: 1.35rem; }
   .sso-btn {
     display: flex; align-items: center; justify-content: center; gap: 0.5rem;
-    padding: 0.7rem 1rem; border-radius: 9px; background: #1e293b; color: #f8fafc;
-    border: 1px solid #334155; text-decoration: none; font-weight: 600; font-size: 0.92rem;
+    min-height: 44px; padding: 0.65rem 1.2rem;
+    border-radius: 9999px;
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+    text-decoration: none; font-weight: 600; font-size: 0.9rem;
+    transition: filter 0.16s ease;
   }
-  .sso-btn:hover { background: #263449; border-color: #06b6d4; }
+  .sso-btn:hover { filter: brightness(0.96); }
   .divider {
-    display: flex; align-items: center; gap: 0.75rem; color: #64748b;
-    font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; margin: 1.1rem 0;
+    display: flex; align-items: center; gap: 0.75rem;
+    color: var(--md-sys-color-on-surface-variant);
+    font-size: 0.76rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;
+    margin: 1.2rem 0;
   }
-  .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: #1e293b; }
-  form { display: flex; flex-direction: column; gap: 0.8rem; }
-  label { font-size: 0.82rem; color: #94a3b8; display: flex; flex-direction: column; gap: 0.3rem; }
+  .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--md-sys-color-outline-variant); }
+  form { display: flex; flex-direction: column; gap: 0.9rem; }
+  label {
+    font-size: 0.8rem; font-weight: 600;
+    color: var(--md-sys-color-on-surface-variant);
+    display: flex; flex-direction: column; gap: 0.35rem;
+  }
   input {
-    background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px;
-    padding: 0.68rem 0.85rem; font-size: 0.94rem;
+    background: var(--md-sys-color-surface-container-low);
+    color: var(--md-sys-color-on-surface);
+    border: 1px solid var(--md-sys-color-outline);
+    border-radius: 12px;
+    padding: 0.72rem 0.9rem;
+    font-size: 0.94rem;
+    font-family: inherit;
+  }
+  input:focus {
+    outline: none;
+    border-color: var(--md-sys-color-primary);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--md-sys-color-primary) 24%, transparent);
   }
   button[type=submit] {
-    background: linear-gradient(135deg, #06b6d4, #10b981); color: #042f2e;
-    border: none; border-radius: 9px; padding: 0.75rem; font-weight: 800; font-size: 0.96rem;
-    cursor: pointer; margin-top: 0.3rem;
+    background: var(--md-sys-color-primary);
+    color: var(--md-sys-color-on-primary);
+    border: none;
+    border-radius: 9999px;
+    min-height: 44px;
+    padding: 0.75rem;
+    font-weight: 600;
+    font-size: 0.95rem;
+    cursor: pointer;
+    margin-top: 0.35rem;
+    transition: filter 0.16s ease;
   }
-  #err { color: #fca5a5; font-size: 0.86rem; min-height: 1.2rem; text-align: center; }
+  button[type=submit]:hover { filter: brightness(1.06); }
+  #err { color: var(--md-sys-color-error); font-size: 0.86rem; min-height: 1.2rem; text-align: center; font-weight: 500; }
 </style>
 </head>
 <body>
@@ -73,6 +147,12 @@
   </div>
 
 <script>
+(function syncTheme() {
+  const saved = localStorage.getItem("moderator_m3_theme");
+  const pref = saved || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  document.documentElement.setAttribute("data-theme", pref);
+})();
+
 async function init() {
   const res = await fetch("/api/auth/providers");
   const d = await res.json();

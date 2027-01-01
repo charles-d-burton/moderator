@@ -456,6 +456,33 @@ func (m *Manager) CheckBypass(domain string) bool {
 	return ok
 }
 
+// CheckDomainWhitelist checks domain-level whitelist rules only (excluding URL-prefix rules).
+func (m *Manager) CheckDomainWhitelist(domain string) (bool, string) {
+	snap := m.snapshot.Load()
+	ok, matched, _ := snap.Whitelist.Match(domain)
+	return ok, matched
+}
+
+// HasBlacklistPrefixForDomain reports whether any URL-prefix blacklist rule targets
+// domain (or a parent/subdomain of domain), meaning path-level inspection is required.
+func (m *Manager) HasBlacklistPrefixForDomain(domain string) bool {
+	snap := m.snapshot.Load()
+	if len(snap.BlacklistPrefixes) == 0 {
+		return false
+	}
+	d := NormalizeDomain(domain)
+	for _, p := range snap.BlacklistPrefixes {
+		host := p
+		if idx := strings.IndexByte(host, '/'); idx >= 0 {
+			host = host[:idx]
+		}
+		if host == d || strings.HasSuffix(d, "."+host) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) FeedDomainCount() int {
 	return m.snapshot.Load().FeedDomainCount
 }

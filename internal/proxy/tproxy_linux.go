@@ -163,5 +163,12 @@ func (s *Server) handleTransparentHTTPSConn(conn net.Conn) {
 		return
 	}
 
+	// Whitelisted & whole-domain remembered sites skip TLS MITM completely (zero interception!).
+	if ok, res := s.engine.CheckDomainPassthrough(context.Background(), domain); ok {
+		s.engine.RecordAuditForStudent(context.Background(), clientIP, studentID, studentEmail, "TLS-PASSTHROUGH", domain, "https://"+domain+"/", res, time.Since(start))
+		s.tunnelRaw(replayConn, targetAddr)
+		return
+	}
+
 	s.serveMITMConn(replayConn, host, targetAddr, clientIP, studentID, studentEmail)
 }
