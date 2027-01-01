@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
-// Moderator dual-stack (IPv4 + IPv6) eBPF fast-path:
+// Moderator dual-stack (IPv4 + IPv6) eBPF fast-path with full Traffic Controls:
 //   1. XDP ingress: immediately drops packets destined for blacklisted IPv4/IPv6 IPs.
 //   2. TC ingress:
 //      - Drops blacklisted IPv4/IPv6 IPs
 //      - Passes whitelisted TLS-bypass & local gateway IPv4/IPv6 IPs untouched
-//      - Handles UDP/443 QUIC according to quic_mode:
-//          0 = passthrough, 1 = block (drop -> TCP TLS 1.3 fallback),
-//          2 = inspect (mark with fwmark -> Go dual-stack UDP TPROXY HTTP/3 MITM!)
-//      - Marks uncategorized TCP HTTP (80) & HTTPS (443) flows with fwmark
-//        so Linux policy routing delivers them to the Go dual-stack TPROXY socket.
-//      - Emits ring-buffer telemetry events to the Go control plane.
+//      - Enforces External DNS / DoT bypass blocking (UDP/TCP 53, TCP 853) when enabled
+//      - Evaluates admin per-port allow/block overrides (`port_rules` hash map)
+//      - Controls Plain HTTP (TCP/80): allow | inspect (TPROXY) | block
+//      - Controls HTTPS (TCP/443): allow | inspect (TPROXY)
+//      - Controls QUIC/HTTP3 (UDP/443): passthrough | block | inspect (UDP TPROXY)
+//      - Controls all other non-web TCP/UDP/ICMP traffic: allow (default) | block (lockdown)
 
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
@@ -30,7 +30,10 @@
 #define STAT_TC_REDIRECTED     5
 #define STAT_TC_QUIC_DROPPED   6
 #define STAT_TC_QUIC_REDIRECT  7
-#define STAT_MAX               8
+#define STAT_TC_DNS_BLOCKED    8
+#define STAT_TC_OTHER_ALLOWED  9
+#define STAT_TC_OTHER_DROPPED  10
+#define STAT_MAX               11
 
 #define EVENT_XDP_DROP         1
 #define EVENT_TC_DROP          2
@@ -43,6 +46,16 @@
 #define QUIC_MODE_BLOCK        1
 #define QUIC_MODE_INSPECT      2
 
+#define HTTP_MODE_ALLOW        0
+#define HTTP_MODE_INSPECT      1
+#define HTTP_MODE_BLOCK        2
+
+#define HTTPS_MODE_ALLOW       0
+#define HTTPS_MODE_INSPECT     1
+
+#define PORT_ACTION_ALLOW      1
+#define PORT_ACTION_BLOCK      2
+
 struct moderator_config {
 	__u32 proxy_mark;
 	__u16 http_port;
@@ -51,10 +64,20 @@ struct moderator_config {
 	__u32 emit_events;
 	__u32 quic_mode;
 	__u32 is_l3;
+	__u32 http_mode;
+	__u32 https_mode;
+	__u32 block_external_dns;
+	__u32 default_other_block;
 };
 
 struct ipv6_key {
 	__u8 addr[16];
+};
+
+struct port_key {
+	__u16 port;
+	__u8  proto; // IPPROTO_TCP (6), IPPROTO_UDP (17), or 0 (any)
+	__u8  pad;
 };
 
 struct flow_event {
@@ -94,6 +117,13 @@ struct {
 	__type(key, struct ipv6_key);
 	__type(value, __u64);
 } bypass_ips6 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 2048);
+	__type(key, struct port_key);
+	__type(value, __u8);
+} port_rules SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -145,6 +175,20 @@ static __always_inline int is_ipv6_active(void *map, const struct in6_addr *addr
 	}
 	__u64 now = bpf_ktime_get_ns();
 	return now < *expiry;
+}
+
+static __always_inline __u8 lookup_port_rule(__u16 port, __u8 proto) {
+	struct port_key key = { .port = port, .proto = proto, .pad = 0 };
+	__u8 *act = bpf_map_lookup_elem(&port_rules, &key);
+	if (act) {
+		return *act;
+	}
+	key.proto = 0;
+	act = bpf_map_lookup_elem(&port_rules, &key);
+	if (act) {
+		return *act;
+	}
+	return 0;
 }
 
 static __always_inline void emit_flow_event(
@@ -243,67 +287,136 @@ static __always_inline int handle_tc_l4(
 	__u32 dst_ip4,
 	int emit_v4_event
 ) {
+	// Traffic destined to local gateway IPs or explicit TLS-bypass IPs always passes untouched.
+	if (bypassed) {
+		inc_stat(STAT_TC_BYPASSED);
+		return TC_ACT_OK;
+	}
+
+	__u16 http_port = cfg && cfg->http_port ? cfg->http_port : 80;
 	__u16 https_port = cfg && cfg->https_port ? cfg->https_port : 443;
 
-	// UDP/443 QUIC / HTTP/3 handling (passthrough, block, or native TPROXY inspect)
-	if (proto == IPPROTO_UDP && cfg && cfg->quic_mode != QUIC_MODE_PASSTHROUGH) {
+	if (proto == IPPROTO_UDP) {
 		struct udphdr *udp = l4;
 		if ((void *)(udp + 1) > data_end) {
 			return TC_ACT_OK;
 		}
-		if (bpf_ntohs(udp->dest) != https_port) {
-			return TC_ACT_OK;
-		}
-		if (bypassed) {
-			inc_stat(STAT_TC_BYPASSED);
-			return TC_ACT_OK;
-		}
-		if (cfg->quic_mode == QUIC_MODE_BLOCK) {
-			inc_stat(STAT_TC_QUIC_DROPPED);
+		__u16 dport = bpf_ntohs(udp->dest);
+
+		// External DNS bypass prevention (UDP/53 to non-gateway IPs)
+		if (dport == 53 && cfg && cfg->block_external_dns) {
+			inc_stat(STAT_TC_DNS_BLOCKED);
 			return TC_ACT_SHOT;
 		}
-		if (cfg->quic_mode == QUIC_MODE_INSPECT && cfg->proxy_mark != 0) {
-			skb->mark = cfg->proxy_mark;
-			inc_stat(STAT_TC_QUIC_REDIRECT);
+
+		// Explicit per-port admin override
+		__u8 pact = lookup_port_rule(dport, IPPROTO_UDP);
+		if (pact == PORT_ACTION_BLOCK) {
+			inc_stat(STAT_TC_OTHER_DROPPED);
+			return TC_ACT_SHOT;
+		}
+		if (pact == PORT_ACTION_ALLOW && dport != https_port) {
+			inc_stat(STAT_TC_OTHER_ALLOWED);
 			return TC_ACT_OK;
 		}
-		return TC_ACT_OK;
-	}
 
-	if (proto != IPPROTO_TCP) {
-		return TC_ACT_OK;
-	}
-
-	struct tcphdr *tcp = l4;
-	if ((void *)(tcp + 1) > data_end) {
-		return TC_ACT_OK;
-	}
-
-	__u16 dport = bpf_ntohs(tcp->dest);
-	__u16 http_port = cfg && cfg->http_port ? cfg->http_port : 80;
-
-	if (dport != http_port && dport != https_port) {
-		return TC_ACT_OK;
-	}
-
-	// Whitelisted / TLS-bypass / local gateway IPs skip proxy mark
-	if (bypassed) {
-		inc_stat(STAT_TC_BYPASSED);
-		if (emit_v4_event && cfg && cfg->emit_events && tcp->syn && !tcp->ack) {
-			emit_flow_event(src_ip4, dst_ip4, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_BYPASS);
+		// UDP/443 QUIC / HTTP/3 handling
+		if (dport == https_port && cfg) {
+			if (cfg->quic_mode == QUIC_MODE_BLOCK) {
+				inc_stat(STAT_TC_QUIC_DROPPED);
+				return TC_ACT_SHOT;
+			}
+			if (cfg->quic_mode == QUIC_MODE_INSPECT && cfg->proxy_mark != 0) {
+				skb->mark = cfg->proxy_mark;
+				inc_stat(STAT_TC_QUIC_REDIRECT);
+				return TC_ACT_OK;
+			}
+			inc_stat(STAT_TC_OTHER_ALLOWED);
+			return TC_ACT_OK;
 		}
+
+		// All other UDP ports
+		if (cfg && cfg->default_other_block) {
+			inc_stat(STAT_TC_OTHER_DROPPED);
+			return TC_ACT_SHOT;
+		}
+		inc_stat(STAT_TC_OTHER_ALLOWED);
 		return TC_ACT_OK;
 	}
 
-	// Mark uncategorized HTTP/HTTPS traffic for Linux TPROXY delivery to Go proxy
-	if (cfg && cfg->enable_redirect && cfg->proxy_mark != 0) {
-		skb->mark = cfg->proxy_mark;
-		inc_stat(STAT_TC_REDIRECTED);
-		if (emit_v4_event && cfg->emit_events && tcp->syn && !tcp->ack) {
-			emit_flow_event(src_ip4, dst_ip4, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_REDIRECT);
+	if (proto == IPPROTO_TCP) {
+		struct tcphdr *tcp = l4;
+		if ((void *)(tcp + 1) > data_end) {
+			return TC_ACT_OK;
 		}
+		__u16 dport = bpf_ntohs(tcp->dest);
+
+		// External DNS (TCP/53) and DNS-over-TLS (TCP/853) bypass prevention
+		if ((dport == 53 || dport == 853) && cfg && cfg->block_external_dns) {
+			inc_stat(STAT_TC_DNS_BLOCKED);
+			return TC_ACT_SHOT;
+		}
+
+		// Explicit per-port admin override
+		__u8 pact = lookup_port_rule(dport, IPPROTO_TCP);
+		if (pact == PORT_ACTION_BLOCK) {
+			inc_stat(STAT_TC_OTHER_DROPPED);
+			return TC_ACT_SHOT;
+		}
+		if (pact == PORT_ACTION_ALLOW && dport != http_port && dport != https_port) {
+			inc_stat(STAT_TC_OTHER_ALLOWED);
+			return TC_ACT_OK;
+		}
+
+		// Plain HTTP (TCP/80)
+		if (dport == http_port) {
+			if (!cfg || cfg->http_mode == HTTP_MODE_INSPECT) {
+				if (cfg && cfg->enable_redirect && cfg->proxy_mark != 0) {
+					skb->mark = cfg->proxy_mark;
+					inc_stat(STAT_TC_REDIRECTED);
+					if (emit_v4_event && cfg->emit_events && tcp->syn && !tcp->ack) {
+						emit_flow_event(src_ip4, dst_ip4, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_REDIRECT);
+					}
+				}
+				return TC_ACT_OK;
+			}
+			if (cfg->http_mode == HTTP_MODE_BLOCK) {
+				inc_stat(STAT_TC_OTHER_DROPPED);
+				return TC_ACT_SHOT;
+			}
+			// HTTP_MODE_ALLOW: pass directly without TPROXY/AI interception
+			inc_stat(STAT_TC_OTHER_ALLOWED);
+			return TC_ACT_OK;
+		}
+
+		// HTTPS (TCP/443)
+		if (dport == https_port) {
+			if (!cfg || cfg->https_mode == HTTPS_MODE_INSPECT) {
+				if (cfg && cfg->enable_redirect && cfg->proxy_mark != 0) {
+					skb->mark = cfg->proxy_mark;
+					inc_stat(STAT_TC_REDIRECTED);
+					if (emit_v4_event && cfg->emit_events && tcp->syn && !tcp->ack) {
+						emit_flow_event(src_ip4, dst_ip4, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_REDIRECT);
+					}
+				}
+				return TC_ACT_OK;
+			}
+			// HTTPS_MODE_ALLOW: pass directly (DNS & IP blacklists still enforced!)
+			inc_stat(STAT_TC_OTHER_ALLOWED);
+			return TC_ACT_OK;
+		}
+
+		// All other TCP ports (SSH, IMAP/SMTP, custom school apps, etc.)
+		if (cfg && cfg->default_other_block) {
+			inc_stat(STAT_TC_OTHER_DROPPED);
+			return TC_ACT_SHOT;
+		}
+		inc_stat(STAT_TC_OTHER_ALLOWED);
+		return TC_ACT_OK;
 	}
 
+	// ICMP / ICMPv6 and other IP protocols
+	inc_stat(STAT_TC_OTHER_ALLOWED);
 	return TC_ACT_OK;
 }
 

@@ -164,7 +164,16 @@ func main() {
 		logger.Warn("failed warming verdict cache", "err", err)
 	}
 
-	// 8. Start eBPF Fast-Path Controller (XDP + TC + optional QUIC blocking)
+	// 8. Start eBPF Fast-Path Controller (restore portal-saved traffic policy if present)
+	if savedTP, err := st.GetSetting(ctx, "traffic_policy"); err == nil && savedTP != "" {
+		var pol config.TrafficPolicy
+		if jerr := json.Unmarshal([]byte(savedTP), &pol); jerr == nil {
+			cfg.EBPF.Traffic = pol
+			if pol.QUICMode != "" {
+				cfg.EBPF.QUICMode = pol.QUICMode
+			}
+		}
+	}
 	ebpfCtrl := ebpfctrl.New(cfg.EBPF, logger)
 	ebpfCtrl.SetEventHandler(func(ev ebpfctrl.FlowEvent) {
 		logger.Debug("ebpf flow event",
@@ -231,6 +240,12 @@ func main() {
 					_ = lists.ReloadRules(ctx)
 					_ = classSvc.ReloadRegistry(ctx)
 					dashSrv.SyncWireGuardPeers(ctx)
+					if savedTP, err := st.GetSetting(ctx, "traffic_policy"); err == nil && savedTP != "" {
+						var pol config.TrafficPolicy
+						if jerr := json.Unmarshal([]byte(savedTP), &pol); jerr == nil {
+							_ = ebpfCtrl.ApplyTrafficPolicy(pol)
+						}
+					}
 				}
 			}
 		}()

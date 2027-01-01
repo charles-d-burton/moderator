@@ -57,9 +57,12 @@ func (c *Config) Resolve() ResolveResult {
 		c.Auth.CookieSecure = true
 	}
 
-	// 3. Resolve eBPF gateway interface and QUIC mode defaults.
+	// 3. Resolve eBPF gateway interface and traffic policy defaults.
 	if strings.TrimSpace(c.EBPF.Interface) == "" {
 		c.EBPF.Interface = "auto"
+	}
+	if strings.TrimSpace(c.EBPF.Traffic.QUICMode) != "" {
+		c.EBPF.QUICMode = c.EBPF.Traffic.QUICMode
 	}
 	if strings.TrimSpace(c.EBPF.QUICMode) == "" {
 		if c.EBPF.BlockQUIC {
@@ -69,6 +72,16 @@ func (c *Config) Resolve() ResolveResult {
 		}
 	}
 	c.EBPF.QUICMode = strings.ToLower(strings.TrimSpace(c.EBPF.QUICMode))
+	c.EBPF.Traffic.QUICMode = c.EBPF.QUICMode
+	if strings.TrimSpace(c.EBPF.Traffic.HTTPMode) == "" {
+		c.EBPF.Traffic.HTTPMode = "inspect"
+	}
+	if strings.TrimSpace(c.EBPF.Traffic.HTTPSMode) == "" {
+		c.EBPF.Traffic.HTTPSMode = "inspect"
+	}
+	if strings.TrimSpace(c.EBPF.Traffic.DefaultOtherAction) == "" {
+		c.EBPF.Traffic.DefaultOtherAction = "allow"
+	}
 	if c.EBPF.QUICMode == "inspect" {
 		// Allow browsers to upgrade to HTTP/3 when native QUIC inspection is active!
 		c.Proxy.StripAltSvc = false

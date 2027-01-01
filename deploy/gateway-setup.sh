@@ -107,12 +107,25 @@ table inet moderator {
         meta nfproto ipv6 iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 counter tproxy ip6 to :${HTTPS_TPROXY_PORT} accept
     }
 
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        ct state established,related accept
+        iifname "${LAN_IFACE}" oifname "${WAN_IFACE}" accept
+    }
+
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
         oifname "${WAN_IFACE}" masquerade
     }
 }
 EOF
+
+# If Docker is installed, ensure DOCKER-USER allows forwarded traffic from LAN_IFACE (e.g. wg0)
+# so non-web traffic allowed by Moderator's Traffic Controls isn't silently dropped by Docker.
+if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+  iptables -C DOCKER-USER -i "${LAN_IFACE}" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -i "${LAN_IFACE}" -j ACCEPT
+  iptables -C DOCKER-USER -o "${LAN_IFACE}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -o "${LAN_IFACE}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+fi
 
 echo "[4/4] Done! (${NIC_MODE})"
 echo ""

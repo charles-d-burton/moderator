@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds pre-configured, auto-starting deployable student packages for:
-#   - Linux   (.deb for Ubuntu, Pop!_OS COSMIC, Debian, Mint + systemd + XDG autostart)
+#   - Linux   (.deb for Ubuntu/Debian/Pop!_OS/Mint & .rpm for Fedora/RHEL/Rocky/openSUSE)
 #   - Windows (.zip with PowerShell Service + HKLM Run installer)
 #   - macOS   (.tar.gz with LaunchDaemon + LaunchAgent installer)
 #
@@ -34,7 +34,7 @@ CSV_FILE=""
 PORTAL_URL=""
 ENROLL_TOKEN=""
 CA_CERT=""
-TARGET="all" # all | deb | windows | macos
+TARGET="all" # all | deb | rpm | windows | macos
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -190,6 +190,82 @@ EOF
   echo "  [linux .deb]   ${out_deb}"
 }
 
+build_linux_rpm() {
+  if ! command -v rpmbuild >/dev/null 2>&1; then
+    echo "  [linux .rpm]   skipped (install 'rpm' / 'rpm-build' to emit .rpm packages)"
+    return
+  fi
+  local email="$1" name="$2" slug="$3"
+  build_bins linux amd64 ""
+  local topdir="${BUILD_CACHE}/rpm_${slug}"
+  rm -rf "${topdir}"
+  mkdir -p "${topdir}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+
+  install -m 0755 "${BUILD_CACHE}/linux_amd64/moderator-agentd" "${topdir}/SOURCES/moderator-agentd"
+  install -m 0755 "${BUILD_CACHE}/linux_amd64/moderator-tray" "${topdir}/SOURCES/moderator-tray"
+  install -m 0644 "${AGENT_ROOT}/deploy/moderator-agentd.service" "${topdir}/SOURCES/moderator-agentd.service"
+  install -m 0644 "${AGENT_ROOT}/deploy/moderator-tray.desktop" "${topdir}/SOURCES/moderator-tray.desktop"
+  write_agent_yaml "${topdir}/SOURCES/agent.yaml" "${email}" "${name}" "/var/lib/moderator-agent" "/run/moderator-agent/status.sock" "mod0"
+
+  local ca_install="" ca_file=""
+  if [[ -n "${CA_CERT}" && -f "${CA_CERT}" ]]; then
+    install -m 0644 "${CA_CERT}" "${topdir}/SOURCES/moderator-ca.crt"
+    ca_install="install -D -m 0644 %{_sourcedir}/moderator-ca.crt %{buildroot}/etc/pki/ca-trust/source/anchors/moderator-ca.crt"
+    ca_file="/etc/pki/ca-trust/source/anchors/moderator-ca.crt"
+  fi
+
+  cat > "${topdir}/SPECS/moderator-agent.spec" <<EOF
+Name:           moderator-agent
+Version:        ${VERSION}
+Release:        1
+Summary:        Moderator School Web Filter Agent (${email})
+License:        MIT
+Requires:       iproute, ca-certificates, nss-tools, systemd, xdg-utils
+
+%description
+Installs and auto-starts the Moderator virtual TUN daemon and desktop status
+bar indicator (Fedora, RHEL, Rocky, AlmaLinux, openSUSE).
+
+%install
+install -D -m 0755 %{_sourcedir}/moderator-agentd %{buildroot}/usr/local/bin/moderator-agentd
+install -D -m 0755 %{_sourcedir}/moderator-tray %{buildroot}/usr/local/bin/moderator-tray
+install -D -m 0600 %{_sourcedir}/agent.yaml %{buildroot}/etc/moderator-agent/agent.yaml
+install -D -m 0644 %{_sourcedir}/moderator-agentd.service %{buildroot}/etc/systemd/system/moderator-agentd.service
+install -D -m 0644 %{_sourcedir}/moderator-tray.desktop %{buildroot}/etc/xdg/autostart/moderator-tray.desktop
+${ca_install}
+
+%files
+/usr/local/bin/moderator-agentd
+/usr/local/bin/moderator-tray
+%config(noreplace) /etc/moderator-agent/agent.yaml
+/etc/systemd/system/moderator-agentd.service
+/etc/xdg/autostart/moderator-tray.desktop
+${ca_file}
+
+%post
+if command -v update-ca-trust >/dev/null 2>&1; then
+  update-ca-trust extract >/dev/null 2>&1 || true
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  systemctl enable --now moderator-agentd.service || true
+fi
+
+%preun
+if [ \$1 -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl disable --now moderator-agentd.service || true
+fi
+pkill -x moderator-tray 2>/dev/null || true
+EOF
+
+  rpmbuild --quiet --define "_topdir ${topdir}" -bb "${topdir}/SPECS/moderator-agent.spec"
+  local built_rpm
+  built_rpm="$(find "${topdir}/RPMS" -name '*.rpm' | head -n 1)"
+  local out_rpm="${OUT_DIR}/moderator-agent-${VERSION}-${slug}.x86_64.rpm"
+  cp "${built_rpm}" "${out_rpm}"
+  echo "  [linux .rpm]   ${out_rpm}"
+}
+
 build_windows_zip() {
   local email="$1" name="$2" slug="$3"
   build_bins windows amd64 ".exe"
@@ -241,13 +317,15 @@ package_one() {
   case "${TARGET}" in
     all)
       build_linux_deb "${email}" "${name}" "${slug}"
+      build_linux_rpm "${email}" "${name}" "${slug}"
       build_windows_zip "${email}" "${name}" "${slug}"
       build_macos_tar "${email}" "${name}" "${slug}"
       ;;
     deb|linux) build_linux_deb "${email}" "${name}" "${slug}" ;;
+    rpm)       build_linux_rpm "${email}" "${name}" "${slug}" ;;
     windows)   build_windows_zip "${email}" "${name}" "${slug}" ;;
     macos)     build_macos_tar "${email}" "${name}" "${slug}" ;;
-    *) echo "ERROR: unknown --target ${TARGET} (use all|deb|windows|macos)" >&2; exit 1 ;;
+    *) echo "ERROR: unknown --target ${TARGET} (use all|deb|rpm|windows|macos)" >&2; exit 1 ;;
   esac
 }
 

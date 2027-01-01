@@ -28,9 +28,12 @@ if (Test-Path "$ScriptDir\moderator-tray.exe") {
 Copy-Item "$ScriptDir\agent.yaml" "$DataDir\agent.yaml" -Force
 
 # Install School Root CA into LocalMachine Trusted Root Certification Authorities
+# and enable Firefox Enterprise Roots policy so Chrome, Edge, and Firefox all trust it.
 if (Test-Path "$ScriptDir\moderator-ca.crt") {
     Copy-Item "$ScriptDir\moderator-ca.crt" "$DataDir\moderator-ca.crt" -Force
     certutil -addstore -f "Root" "$DataDir\moderator-ca.crt" | Out-Null
+    New-Item -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\Certificates" -Force | Out-Null
+    Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Mozilla\Firefox\Certificates" -Name "ImportEnterpriseRoots" -Type DWord -Value 1
 }
 
 # Register ModeratorAgent as an Automatic Windows Service with crash recovery

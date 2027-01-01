@@ -27,20 +27,33 @@ import (
 var bpfELF []byte
 
 const (
-	statXDPTotal          uint32 = 0
-	statXDPDropped        uint32 = 1
-	statTCTotal           uint32 = 2
-	statTCDropped         uint32 = 3
-	statTCBypassed        uint32 = 4
-	statTCRedirected      uint32 = 5
-	statTCQUICDropped     uint32 = 6
-	statTCQUICRedirected  uint32 = 7
+	statXDPTotal         uint32 = 0
+	statXDPDropped       uint32 = 1
+	statTCTotal          uint32 = 2
+	statTCDropped        uint32 = 3
+	statTCBypassed       uint32 = 4
+	statTCRedirected     uint32 = 5
+	statTCQUICDropped    uint32 = 6
+	statTCQUICRedirected uint32 = 7
+	statTCDNSBlocked     uint32 = 8
+	statTCOtherAllowed   uint32 = 9
+	statTCOtherDropped   uint32 = 10
 )
 
 const (
 	quicModePassthrough uint32 = 0
 	quicModeBlock       uint32 = 1
 	quicModeInspect     uint32 = 2
+
+	httpModeAllow   uint32 = 0
+	httpModeInspect uint32 = 1
+	httpModeBlock   uint32 = 2
+
+	httpsModeAllow   uint32 = 0
+	httpsModeInspect uint32 = 1
+
+	portActionAllow uint8 = 1
+	portActionBlock uint8 = 2
 )
 
 // Atomic state bitmask manipulated with Go 1.23+ atomic.Uint32.Or / .And.
@@ -53,13 +66,23 @@ const (
 )
 
 type bpfConfig struct {
-	ProxyMark      uint32
-	HTTPPort       uint16
-	HTTPSPort      uint16
-	EnableRedirect uint32
-	EmitEvents     uint32
-	QUICMode       uint32
-	IsL3           uint32
+	ProxyMark         uint32
+	HTTPPort          uint16
+	HTTPSPort         uint16
+	EnableRedirect    uint32
+	EmitEvents        uint32
+	QUICMode          uint32
+	IsL3              uint32
+	HTTPMode          uint32
+	HTTPSMode         uint32
+	BlockExternalDNS  uint32
+	DefaultOtherBlock uint32
+}
+
+type bpfPortKey struct {
+	Port  uint16
+	Proto uint8
+	Pad   uint8
 }
 
 type FlowEvent struct {
@@ -84,20 +107,28 @@ type Stats struct {
 	TCDropped     uint64 `json:"tc_dropped"`
 	TCBypassed    uint64 `json:"tc_bypassed"`
 	TCRedirected  uint64 `json:"tc_redirected"`
-	TCQUICDropped    uint64 `json:"tc_quic_dropped"`
-	TCQUICRedirected uint64 `json:"tc_quic_redirected"`
-	QUICMode         string `json:"quic_mode"`
-	Error            string `json:"error,omitempty"`
+	TCQUICDropped      uint64 `json:"tc_quic_dropped"`
+	TCQUICRedirected   uint64 `json:"tc_quic_redirected"`
+	TCDNSBlocked       uint64 `json:"tc_dns_blocked"`
+	TCOtherAllowed     uint64 `json:"tc_other_allowed"`
+	TCOtherDropped     uint64 `json:"tc_other_dropped"`
+	QUICMode           string `json:"quic_mode"`
+	HTTPMode           string `json:"http_mode"`
+	HTTPSMode          string `json:"https_mode"`
+	DefaultOtherAction string `json:"default_other_action"`
+	Error              string `json:"error,omitempty"`
 }
 
 // bpfMapRefs is published atomically via atomic.Pointer so hot-path IP map
 // updates and per-CPU stat reads happen lock-free with zero channel hops.
 type bpfMapRefs struct {
-	blockedMap  *ebpf.Map
-	blockedMap6 *ebpf.Map
-	bypassMap   *ebpf.Map
-	bypassMap6  *ebpf.Map
-	statsMap    *ebpf.Map
+	blockedMap   *ebpf.Map
+	blockedMap6  *ebpf.Map
+	bypassMap    *ebpf.Map
+	bypassMap6   *ebpf.Map
+	portRulesMap *ebpf.Map
+	configMap    *ebpf.Map
+	statsMap     *ebpf.Map
 }
 
 type lifecycleState struct {
@@ -129,6 +160,7 @@ type Controller struct {
 	cmdCh         chan ctrlCmd
 	flags         atomic.Uint32
 	resolvedIface atomic.Pointer[string]
+	trafficPolicy atomic.Pointer[config.TrafficPolicy]
 	maps          atomic.Pointer[bpfMapRefs]
 	attachErr     atomic.Pointer[string]
 	onEvent       atomic.Pointer[func(FlowEvent)]
@@ -138,13 +170,50 @@ func New(cfg config.EBPFConfig, logger *slog.Logger) *Controller {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	pol := normalizeTrafficPolicy(cfg.Traffic, cfg.QUICMode, cfg.BlockQUIC)
 	c := &Controller{
 		cfg:    cfg,
 		logger: logger,
 		cmdCh:  make(chan ctrlCmd, 8),
 	}
+	c.trafficPolicy.Store(&pol)
 	go c.runLifecycleActor()
 	return c
+}
+
+// TrafficPolicy returns the active network traffic control policy lock-free.
+func (c *Controller) TrafficPolicy() config.TrafficPolicy {
+	if p := c.trafficPolicy.Load(); p != nil {
+		return *p
+	}
+	return normalizeTrafficPolicy(c.cfg.Traffic, c.cfg.QUICMode, c.cfg.BlockQUIC)
+}
+
+// ApplyTrafficPolicy updates HTTP, HTTPS, QUIC, External DNS, non-web default,
+// and per-port eBPF maps live without restarting the server.
+func (c *Controller) ApplyTrafficPolicy(pol config.TrafficPolicy) error {
+	pol = normalizeTrafficPolicy(pol, pol.QUICMode, false)
+	c.trafficPolicy.Store(&pol)
+
+	refs := c.maps.Load()
+	if c.flags.Load()&flagActive == 0 || refs == nil {
+		return nil
+	}
+	if err := c.writeConfigMap(refs.configMap, pol); err != nil {
+		return err
+	}
+	if err := c.syncPortRulesMap(refs.portRulesMap, pol.PortRules); err != nil {
+		return err
+	}
+	c.logger.Info("eBPF traffic policy updated live",
+		"http_mode", pol.HTTPMode,
+		"https_mode", pol.HTTPSMode,
+		"quic_mode", pol.QUICMode,
+		"block_external_dns", pol.BlockExternalDNS,
+		"default_other_action", pol.DefaultOtherAction,
+		"port_rules", len(pol.PortRules),
+	)
+	return nil
 }
 
 // LoadSpec parses and validates the embedded eBPF ELF without requiring root privileges.
@@ -243,30 +312,21 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 
 	st.coll = coll
 	configMap := coll.Maps["config_map"]
+	portRulesMap := coll.Maps["port_rules"]
 	eventsMap := coll.Maps["events"]
 
 	mark := c.cfg.ProxyMark
 	if mark == 0 {
 		mark = 1
 	}
-	qMode := parseQUICMode(c.cfg.QUICMode, c.cfg.BlockQUIC)
-	var isL3Val uint32
-	if isL3 {
-		isL3Val = 1
-	}
-	bcfg := bpfConfig{
-		ProxyMark:      mark,
-		HTTPPort:       80,
-		HTTPSPort:      443,
-		EnableRedirect: 1,
-		EmitEvents:     1,
-		QUICMode:       qMode,
-		IsL3:           isL3Val,
-	}
-	zero := uint32(0)
-	if err := configMap.Put(&zero, &bcfg); err != nil {
+	pol := c.TrafficPolicy()
+	if err := c.writeConfigMap(configMap, pol); err != nil {
 		_ = c.handleClose(st)
 		return fmt.Errorf("populate config_map: %w", err)
+	}
+	if err := c.syncPortRulesMap(portRulesMap, pol.PortRules); err != nil {
+		_ = c.handleClose(st)
+		return fmt.Errorf("populate port_rules: %w", err)
 	}
 
 	if c.cfg.AttachXDP {
@@ -326,11 +386,13 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 	}
 
 	c.maps.Store(&bpfMapRefs{
-		blockedMap:  coll.Maps["blocked_ips"],
-		blockedMap6: coll.Maps["blocked_ips6"],
-		bypassMap:   bypassMap,
-		bypassMap6:  bypassMap6,
-		statsMap:    coll.Maps["stats_map"],
+		blockedMap:   coll.Maps["blocked_ips"],
+		blockedMap6:  coll.Maps["blocked_ips6"],
+		bypassMap:    bypassMap,
+		bypassMap6:   bypassMap6,
+		portRulesMap: portRulesMap,
+		configMap:    configMap,
+		statsMap:     coll.Maps["stats_map"],
 	})
 	c.flags.Or(flagActive)
 
@@ -375,6 +437,129 @@ func (c *Controller) consumeEvents(ctx context.Context, rb *ringbuf.Reader) {
 		if fnPtr := c.onEvent.Load(); fnPtr != nil && *fnPtr != nil {
 			(*fnPtr)(ev)
 		}
+	}
+}
+
+func (c *Controller) writeConfigMap(m *ebpf.Map, pol config.TrafficPolicy) error {
+	if m == nil {
+		return nil
+	}
+	mark := c.cfg.ProxyMark
+	if mark == 0 {
+		mark = 1
+	}
+	var isL3Val, blockDNS, otherBlock uint32
+	if c.flags.Load()&flagL3 != 0 {
+		isL3Val = 1
+	}
+	if pol.BlockExternalDNS {
+		blockDNS = 1
+	}
+	if pol.DefaultOtherAction == "block" {
+		otherBlock = 1
+	}
+	bcfg := bpfConfig{
+		ProxyMark:         mark,
+		HTTPPort:          80,
+		HTTPSPort:         443,
+		EnableRedirect:    1,
+		EmitEvents:        1,
+		QUICMode:          parseQUICMode(pol.QUICMode, false),
+		IsL3:              isL3Val,
+		HTTPMode:          parseHTTPMode(pol.HTTPMode),
+		HTTPSMode:         parseHTTPSMode(pol.HTTPSMode),
+		BlockExternalDNS:  blockDNS,
+		DefaultOtherBlock: otherBlock,
+	}
+	zero := uint32(0)
+	return m.Put(&zero, &bcfg)
+}
+
+func (c *Controller) syncPortRulesMap(m *ebpf.Map, rules []config.PortRule) error {
+	if m == nil {
+		return nil
+	}
+	// Clear existing entries first.
+	var keys []bpfPortKey
+	var k bpfPortKey
+	var v uint8
+	iter := m.Iterate()
+	for iter.Next(&k, &v) {
+		keys = append(keys, k)
+	}
+	for _, old := range keys {
+		_ = m.Delete(&old)
+	}
+	for _, r := range rules {
+		if r.Port == 0 {
+			continue
+		}
+		var proto uint8
+		switch strings.ToLower(strings.TrimSpace(r.Proto)) {
+		case "tcp":
+			proto = 6
+		case "udp":
+			proto = 17
+		default:
+			proto = 0
+		}
+		act := portActionAllow
+		if strings.EqualFold(strings.TrimSpace(r.Action), "block") {
+			act = portActionBlock
+		}
+		pk := bpfPortKey{Port: r.Port, Proto: proto}
+		if err := m.Put(&pk, &act); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeTrafficPolicy(pol config.TrafficPolicy, fallbackQUIC string, legacyBlockQUIC bool) config.TrafficPolicy {
+	pol.HTTPMode = strings.ToLower(strings.TrimSpace(pol.HTTPMode))
+	if pol.HTTPMode != "allow" && pol.HTTPMode != "block" && pol.HTTPMode != "inspect" {
+		pol.HTTPMode = "inspect"
+	}
+	pol.HTTPSMode = strings.ToLower(strings.TrimSpace(pol.HTTPSMode))
+	if pol.HTTPSMode != "allow" && pol.HTTPSMode != "inspect" {
+		pol.HTTPSMode = "inspect"
+	}
+	q := strings.ToLower(strings.TrimSpace(pol.QUICMode))
+	if q == "" {
+		q = strings.ToLower(strings.TrimSpace(fallbackQUIC))
+	}
+	if q != "inspect" && q != "block" && q != "passthrough" {
+		if legacyBlockQUIC {
+			q = "block"
+		} else {
+			q = "inspect"
+		}
+	}
+	pol.QUICMode = q
+	pol.DefaultOtherAction = strings.ToLower(strings.TrimSpace(pol.DefaultOtherAction))
+	if pol.DefaultOtherAction != "block" {
+		pol.DefaultOtherAction = "allow"
+	}
+	return pol
+}
+
+func parseHTTPMode(mode string) uint32 {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "allow":
+		return httpModeAllow
+	case "block":
+		return httpModeBlock
+	default:
+		return httpModeInspect
+	}
+}
+
+func parseHTTPSMode(mode string) uint32 {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "allow":
+		return httpsModeAllow
+	default:
+		return httpsModeInspect
 	}
 }
 
@@ -502,14 +687,18 @@ func (c *Controller) Stats() Stats {
 	if p := c.resolvedIface.Load(); p != nil && *p != "" {
 		iface = *p
 	}
+	pol := c.TrafficPolicy()
 	out := Stats{
-		Active:      f&flagActive != 0,
-		Interface:   iface,
-		SingleNIC:   f&flagSingleNIC != 0,
-		IsL3:        f&flagL3 != 0,
-		XDPAttached: f&flagXDPAttached != 0,
-		TCAttached:  f&flagTCAttached != 0,
-		QUICMode:    c.cfg.QUICMode,
+		Active:             f&flagActive != 0,
+		Interface:          iface,
+		SingleNIC:          f&flagSingleNIC != 0,
+		IsL3:               f&flagL3 != 0,
+		XDPAttached:        f&flagXDPAttached != 0,
+		TCAttached:         f&flagTCAttached != 0,
+		QUICMode:           pol.QUICMode,
+		HTTPMode:           pol.HTTPMode,
+		HTTPSMode:          pol.HTTPSMode,
+		DefaultOtherAction: pol.DefaultOtherAction,
 	}
 	if errPtr := c.attachErr.Load(); errPtr != nil {
 		out.Error = *errPtr
@@ -526,6 +715,9 @@ func (c *Controller) Stats() Stats {
 	out.TCRedirected = readPerCPUSum(refs.statsMap, statTCRedirected)
 	out.TCQUICDropped = readPerCPUSum(refs.statsMap, statTCQUICDropped)
 	out.TCQUICRedirected = readPerCPUSum(refs.statsMap, statTCQUICRedirected)
+	out.TCDNSBlocked = readPerCPUSum(refs.statsMap, statTCDNSBlocked)
+	out.TCOtherAllowed = readPerCPUSum(refs.statsMap, statTCOtherAllowed)
+	out.TCOtherDropped = readPerCPUSum(refs.statsMap, statTCOtherDropped)
 	return out
 }
 

@@ -51,17 +51,37 @@ type AgentGatewayConfig struct {
 	WGInterface       string `yaml:"wg_interface"`         // Default "wg0" (auto-runs `wg set` when available)
 }
 
+// PortRule controls a specific TCP/UDP destination port in the eBPF kernel fast-path.
+type PortRule struct {
+	Proto  string `yaml:"proto" json:"proto"`   // "tcp", "udp", or "any"
+	Port   uint16 `yaml:"port" json:"port"`     // 1..65535
+	Action string `yaml:"action" json:"action"` // "allow" or "block"
+	Notes  string `yaml:"notes,omitempty" json:"notes,omitempty"`
+}
+
+// TrafficPolicy defines kernel-enforced controls for every traffic class routed
+// through the Moderator gateway (HTTP, HTTPS, QUIC, External DNS/DoT, and all other ports).
+type TrafficPolicy struct {
+	HTTPMode           string     `yaml:"http_mode" json:"http_mode"`                       // inspect | allow | block
+	HTTPSMode          string     `yaml:"https_mode" json:"https_mode"`                     // inspect | allow
+	QUICMode           string     `yaml:"quic_mode" json:"quic_mode"`                       // inspect | block | passthrough
+	BlockExternalDNS   bool       `yaml:"block_external_dns" json:"block_external_dns"`     // Block non-gateway UDP/TCP 53 & TCP 853 (DoT)
+	DefaultOtherAction string     `yaml:"default_other_action" json:"default_other_action"` // allow | block (all other non-web ports)
+	PortRules          []PortRule `yaml:"port_rules" json:"port_rules"`                     // Explicit per-port allow/block overrides
+}
+
 type EBPFConfig struct {
-	Enabled       bool   `yaml:"enabled"`
-	Interface     string `yaml:"interface"`       // LAN-facing interface on Linux gateway (e.g. eth1)
-	AttachXDP     bool   `yaml:"attach_xdp"`      // Attach XDP fast-drop filter
-	AttachTC      bool   `yaml:"attach_tc"`       // Attach TC transparent proxy redirect & bypass filter
-	ProxyMark     uint32 `yaml:"proxy_mark"`      // fwmark used by policy routing for TPROXY (default 0x1)
-	QUICMode      string `yaml:"quic_mode"`       // inspect (native HTTP/3 MITM), block (TCP TLS 1.3 fallback), passthrough
-	BlockQUIC     bool   `yaml:"block_quic"`      // Legacy alias (ignored when quic_mode is set)
-	RequireAttach bool   `yaml:"require_attach"`  // Fail startup if eBPF cannot attach (false = graceful fallback)
-	BlockIPOnDNS  bool   `yaml:"block_ip_on_dns"` // Push IPs resolved for blacklisted domains into blocked_ips map
-	BypassTTLSecs int    `yaml:"bypass_ttl_secs"` // TTL for whitelisted bypass IP entries
+	Enabled       bool          `yaml:"enabled"`
+	Interface     string        `yaml:"interface"`       // LAN-facing interface on Linux gateway (e.g. eth1, wg0)
+	AttachXDP     bool          `yaml:"attach_xdp"`      // Attach XDP fast-drop filter
+	AttachTC      bool          `yaml:"attach_tc"`       // Attach TC transparent proxy redirect & bypass filter
+	ProxyMark     uint32        `yaml:"proxy_mark"`      // fwmark used by policy routing for TPROXY (default 0x1)
+	QUICMode      string        `yaml:"quic_mode"`       // inspect (native HTTP/3 MITM), block (TCP TLS 1.3 fallback), passthrough
+	BlockQUIC     bool          `yaml:"block_quic"`      // Legacy alias (ignored when quic_mode is set)
+	Traffic       TrafficPolicy `yaml:"traffic"`         // Controls for HTTP, HTTPS, QUIC, DNS bypass, and non-web ports
+	RequireAttach bool          `yaml:"require_attach"`  // Fail startup if eBPF cannot attach (false = graceful fallback)
+	BlockIPOnDNS  bool          `yaml:"block_ip_on_dns"` // Push IPs resolved for blacklisted domains into blocked_ips map
+	BypassTTLSecs int           `yaml:"bypass_ttl_secs"` // TTL for whitelisted bypass IP entries
 }
 
 type DNSConfig struct {
@@ -199,13 +219,20 @@ func Default() *Config {
 			ClusterSyncSecs:     15,
 		},
 		EBPF: EBPFConfig{
-			Enabled:       false,
-			Interface:     "auto",
-			AttachXDP:     true,
-			AttachTC:      true,
-			ProxyMark:     1,
-			QUICMode:      "inspect",
-			BlockQUIC:     false,
+			Enabled:   false,
+			Interface: "auto",
+			AttachXDP: true,
+			AttachTC:  true,
+			ProxyMark: 1,
+			QUICMode:  "inspect",
+			BlockQUIC: false,
+			Traffic: TrafficPolicy{
+				HTTPMode:           "inspect",
+				HTTPSMode:          "inspect",
+				QUICMode:           "inspect",
+				BlockExternalDNS:   true,
+				DefaultOtherAction: "allow",
+			},
 			RequireAttach: false,
 			BlockIPOnDNS:  false,
 			BypassTTLSecs: 300,

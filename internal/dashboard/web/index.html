@@ -615,6 +615,10 @@
       </button>
 
       <div class="nav-section-label admin-only">District Admin</div>
+      <button class="admin-only" data-tab="traffic" data-title="Traffic &amp; Port Controls">
+        <svg viewBox="0 0 24 24"><path d="M9 3 5 6.99h3V14h2V6.99h3L9 3zm7 14.01V10h-2v7.01h-3L15 21l4-3.99h-3z"/></svg>
+        <span class="nav-label">Traffic Controls</span>
+      </button>
       <button class="admin-only" data-tab="feeds" data-title="Blocklist Categories">
         <svg viewBox="0 0 24 24"><path d="M12 1 3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg>
         <span class="nav-label">Blocklists</span>
@@ -781,6 +785,91 @@
           <table>
             <thead><tr><th>List</th><th>Pattern</th><th>Match</th><th>Notes</th><th class="admin-only">Action</th></tr></thead>
             <tbody id="rulesBody"></tbody>
+          </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TRAFFIC CONTROLS (ADMIN) -->
+      <section id="tab-traffic" class="tab">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:0.85rem">
+            <div>
+              <h2 style="margin:0">Gateway Traffic &amp; Protocol Controls</h2>
+              <p class="supporting" style="margin:0.2rem 0 0">Applied live in the eBPF kernel fast-path for all IPv4 &amp; IPv6 traffic routed through the gateway (zero restart needed).</p>
+            </div>
+            <button class="btn" onclick="saveTrafficPolicy()">Save &amp; Apply Live</button>
+          </div>
+          <div class="field-grid">
+            <label>Plain HTTP (TCP/80)
+              <select id="tpHttpMode">
+                <option value="inspect">Inspect (Blacklist &rarr; Whitelist &rarr; AI)</option>
+                <option value="allow">Allow Direct (Skip AI / Proxy)</option>
+                <option value="block">Block Unencrypted HTTP</option>
+              </select>
+            </label>
+            <label>HTTPS (TCP/443)
+              <select id="tpHttpsMode">
+                <option value="inspect">Inspect (On-Demand TLS 1.3 MITM)</option>
+                <option value="allow">Allow Direct (DNS &amp; IP Blacklist Only)</option>
+              </select>
+            </label>
+            <label>QUIC / HTTP/3 (UDP/443)
+              <select id="tpQuicMode">
+                <option value="inspect">Inspect (Native HTTP/3 MITM)</option>
+                <option value="block">Block (Force TCP TLS 1.3)</option>
+                <option value="passthrough">Passthrough (Skip QUIC Inspection)</option>
+              </select>
+            </label>
+            <label>All Other Non-Web Ports (SSH, Apps, Zoom, Email)
+              <select id="tpOtherAction">
+                <option value="allow">Allow by Default (Block Only Listed Ports)</option>
+                <option value="block">Strict Web-Only Lockdown (Allow Only Listed Ports)</option>
+              </select>
+            </label>
+          </div>
+          <div class="row" style="margin-bottom:0.85rem">
+            <label class="switch">
+              <input id="tpBlockExtDNS" type="checkbox" checked>
+              <span class="slider"></span>
+            </label>
+            <div>
+              <strong>Block External DNS &amp; DoT Bypass (UDP/TCP 53 &amp; TCP 853)</strong>
+              <div style="font-size:0.8rem;color:var(--md-sys-color-on-surface-variant)">Prevents students from bypassing the school DNS filter with hardcoded 8.8.8.8 / 1.1.1.1 or DNS-over-TLS.</div>
+            </div>
+          </div>
+          <div id="tpStatus" style="color:var(--md-sys-color-secondary);font-size:0.86rem;font-weight:500"></div>
+        </div>
+
+        <div class="card">
+          <h2>Per-Port Allow / Block Rules (eBPF Kernel Map)</h2>
+          <p class="supporting">Override individual TCP/UDP ports (takes precedence over the default non-web policy above).</p>
+          <div class="row" style="margin-bottom:0.75rem">
+            <select id="prProto">
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+              <option value="any">TCP + UDP</option>
+            </select>
+            <input id="prPort" type="number" min="1" max="65535" placeholder="Port (e.g. 22, 1080, 1194)" style="width:180px">
+            <select id="prAction">
+              <option value="block">Block</option>
+              <option value="allow">Allow</option>
+            </select>
+            <input id="prNotes" type="text" placeholder="Label (e.g. OpenVPN, SSH, Zoom WebRTC)" style="flex:1">
+            <button class="btn sec" onclick="addPortRule()">+ Add Port Rule</button>
+          </div>
+          <div class="row" style="margin-bottom:0.9rem">
+            <span style="font-size:0.78rem;color:var(--md-sys-color-on-surface-variant)">Quick presets:</span>
+            <button class="btn outlined sm" onclick="addPresetPort('tcp',22,'allow','SSH')">+ Allow SSH (22)</button>
+            <button class="btn outlined sm" onclick="addPresetPort('udp',123,'allow','NTP Time Sync')">+ Allow NTP (123)</button>
+            <button class="btn outlined sm" onclick="addPresetPort('udp',3478,'allow','Zoom / WebRTC STUN')">+ Allow WebRTC (3478)</button>
+            <button class="btn outlined sm" onclick="addPresetPort('tcp',1080,'block','SOCKS Proxy Bypass')">+ Block SOCKS (1080)</button>
+            <button class="btn outlined sm" onclick="addPresetPort('udp',1194,'block','OpenVPN Bypass')">+ Block OpenVPN (1194)</button>
+          </div>
+          <div class="table-wrap">
+          <table>
+            <thead><tr><th>Protocol</th><th>Port</th><th>Action</th><th>Notes</th><th>Remove</th></tr></thead>
+            <tbody id="portRulesBody"></tbody>
           </table>
           </div>
         </div>
@@ -979,7 +1068,7 @@ async function loadOverview() {
   ).join("");
   const e = d.ebpf;
   document.getElementById("ebpfBox").innerHTML = e.active
-    ? `<span class="pill allow">ACTIVE</span> &nbsp;iface=${esc(e.interface)} (${e.is_l3 ? "L3 dual-stack" : (e.single_nic ? "single-NIC LAN==WAN" : "dual-NIC")}) &middot; quic=${esc(e.quic_mode || "inspect")} &middot; xdp=${e.xdp_attached} &middot; tc=${e.tc_attached}<br>XDP dropped=${e.xdp_dropped} &middot; TC bypassed=${e.tc_bypassed} &middot; tcp_redir=${e.tc_redirected} &middot; quic_redir=${e.tc_quic_redirected} &middot; quic_dropped=${e.tc_quic_dropped}`
+    ? `<span class="pill allow">ACTIVE</span> &nbsp;iface=${esc(e.interface)} (${e.is_l3 ? "L3 dual-stack" : (e.single_nic ? "single-NIC LAN==WAN" : "dual-NIC")}) &middot; http=${esc(e.http_mode || "inspect")} &middot; https=${esc(e.https_mode || "inspect")} &middot; quic=${esc(e.quic_mode || "inspect")} &middot; other=${esc(e.default_other_action || "allow")}<br>XDP drop=${e.xdp_dropped} &middot; TC bypass=${e.tc_bypassed} &middot; tcp_redir=${e.tc_redirected} &middot; quic_redir=${e.tc_quic_redirected} &middot; dns_blk=${e.tc_dns_blocked} &middot; other_ok=${e.tc_other_allowed} &middot; other_blk=${e.tc_other_dropped}`
     : `<span class="pill info">USERSPACE MODE</span> &nbsp;TLS 1.3 + HTTP/3 on-demand inspection active. eBPF fast-path: ${esc(e.error || "disabled in config")}.`;
 }
 
@@ -1137,14 +1226,26 @@ async function loadAudit() {
       <td class="reason-cell">${esc(e.reason)} <span style="color:var(--md-sys-color-on-surface-variant)" class="nowrap">(${e.latency_ms}ms)</span></td>
       <td class="nowrap">
         <div class="actions-cell">
-          <button class="btn sec sm" data-override="allow" data-url="${esc(e.url)}" data-domain="${esc(e.domain)}">Allow</button>
+          ${e.source === 'tls_pinning' && CURRENT_USER.role === 'admin'
+            ? `<button class="btn outlined sm" data-bypass="${esc(e.domain)}">Bypass TLS</button>`
+            : `<button class="btn sec sm" data-override="allow" data-url="${esc(e.url)}" data-domain="${esc(e.domain)}">Allow</button>`}
           <button class="btn danger sm" data-override="block" data-url="${esc(e.url)}" data-domain="${esc(e.domain)}">Block</button>
         </div>
       </td>
     </tr>`).join("") : `<tr><td colspan="7" style="color:var(--md-sys-color-on-surface-variant)">No activity entries match.</td></tr>`;
 }
 
-document.getElementById("auditBody").addEventListener("click", (ev) => {
+document.getElementById("auditBody").addEventListener("click", async (ev) => {
+  const bypassBtn = ev.target.closest("button[data-bypass]");
+  if (bypassBtn) {
+    await api("/api/rules", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({list_type: "bypass", pattern: bypassBtn.dataset.bypass, notes: "Added from pinned cert detection"})
+    });
+    bypassBtn.textContent = "Bypassed";
+    bypassBtn.disabled = true;
+    return;
+  }
   const btn = ev.target.closest("button[data-override]");
   if (!btn) return;
   overrideVerdict(btn.dataset.url, btn.dataset.domain, btn.dataset.override);
@@ -1384,12 +1485,94 @@ async function testAI() {
   }
 }
 
+let TRAFFIC_PORT_RULES = [];
+
+async function loadTrafficPolicy() {
+  const pol = await api("/api/traffic/policy");
+  document.getElementById("tpHttpMode").value = pol.http_mode || "inspect";
+  document.getElementById("tpHttpsMode").value = pol.https_mode || "inspect";
+  document.getElementById("tpQuicMode").value = pol.quic_mode || "inspect";
+  document.getElementById("tpOtherAction").value = pol.default_other_action || "allow";
+  document.getElementById("tpBlockExtDNS").checked = !!pol.block_external_dns;
+  TRAFFIC_PORT_RULES = Array.isArray(pol.port_rules) ? pol.port_rules : [];
+  renderPortRules();
+}
+
+function renderPortRules() {
+  const body = document.getElementById("portRulesBody");
+  body.innerHTML = TRAFFIC_PORT_RULES.length ? TRAFFIC_PORT_RULES.map((r, i) => `
+    <tr>
+      <td class="mono nowrap">${esc((r.proto || "any").toUpperCase())}</td>
+      <td class="mono nowrap">${esc(r.port)}</td>
+      <td class="nowrap"><span class="pill ${r.action === 'allow' ? 'allow' : 'block'}">${esc(r.action)}</span></td>
+      <td>${esc(r.notes || "")}</td>
+      <td class="nowrap"><button class="btn danger sm" onclick="removePortRule(${i})">Remove</button></td>
+    </tr>`).join("") : `<tr><td colspan="5" style="color:var(--md-sys-color-on-surface-variant)">No custom port overrides. Using default policies above.</td></tr>`;
+}
+
+function addPortRule() {
+  const port = Number(document.getElementById("prPort").value || 0);
+  if (port < 1 || port > 65535) return;
+  TRAFFIC_PORT_RULES.push({
+    proto: document.getElementById("prProto").value,
+    port,
+    action: document.getElementById("prAction").value,
+    notes: document.getElementById("prNotes").value.trim()
+  });
+  document.getElementById("prPort").value = "";
+  document.getElementById("prNotes").value = "";
+  renderPortRules();
+  saveTrafficPolicy();
+}
+
+function addPresetPort(proto, port, action, notes) {
+  if (!TRAFFIC_PORT_RULES.some(r => r.proto === proto && r.port === port)) {
+    TRAFFIC_PORT_RULES.push({proto, port, action, notes});
+    renderPortRules();
+    saveTrafficPolicy();
+  }
+}
+
+function removePortRule(idx) {
+  TRAFFIC_PORT_RULES.splice(idx, 1);
+  renderPortRules();
+  saveTrafficPolicy();
+}
+
+async function saveTrafficPolicy() {
+  const st = document.getElementById("tpStatus");
+  st.style.color = "var(--md-sys-color-on-surface-variant)";
+  st.textContent = "Applying policy to eBPF kernel fast-path...";
+  try {
+    const res = await api("/api/traffic/policy", {
+      method: "PUT", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        http_mode: document.getElementById("tpHttpMode").value,
+        https_mode: document.getElementById("tpHttpsMode").value,
+        quic_mode: document.getElementById("tpQuicMode").value,
+        block_external_dns: document.getElementById("tpBlockExtDNS").checked,
+        default_other_action: document.getElementById("tpOtherAction").value,
+        port_rules: TRAFFIC_PORT_RULES
+      })
+    });
+    TRAFFIC_PORT_RULES = res.port_rules || [];
+    renderPortRules();
+    st.style.color = "var(--md-sys-color-secondary)";
+    st.textContent = `Applied live: HTTP=${res.http_mode}, HTTPS=${res.https_mode}, QUIC=${res.quic_mode}, Other=${res.default_other_action}, ExternalDNSBlocked=${res.block_external_dns}`;
+    loadOverview();
+  } catch (err) {
+    st.style.color = "var(--md-sys-color-error)";
+    st.textContent = "Error: " + err.message;
+  }
+}
+
 function refreshTab(tab) {
   if (tab === "overview") loadOverview();
   if (tab === "classrooms") loadClassrooms();
   if (tab === "reviews") loadReviews();
   if (tab === "audit") loadAudit();
   if (tab === "lists") loadRules();
+  if (tab === "traffic") loadTrafficPolicy();
   if (tab === "feeds") loadFeeds();
   if (tab === "users") loadUsers();
   if (tab === "settings") loadAI();

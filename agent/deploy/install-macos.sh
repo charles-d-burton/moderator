@@ -25,6 +25,9 @@ install -m 0600 "${DIR}/agent.yaml" "${APP_SUPPORT}/agent.yaml"
 if [[ -f "${DIR}/moderator-ca.crt" ]]; then
   install -m 0644 "${DIR}/moderator-ca.crt" "${APP_SUPPORT}/moderator-ca.crt"
   security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${APP_SUPPORT}/moderator-ca.crt" || true
+  # Enable Firefox enterprise root trust on macOS
+  defaults write /Library/Preferences/org.mozilla.firefox EnterprisePoliciesEnabled -bool TRUE 2>/dev/null || true
+  defaults write /Library/Preferences/org.mozilla.firefox Certificates -dict ImportEnterpriseRoots -bool TRUE 2>/dev/null || true
 fi
 
 install -m 0644 "${DIR}/com.school.moderator.agentd.plist" /Library/LaunchDaemons/com.school.moderator.agentd.plist

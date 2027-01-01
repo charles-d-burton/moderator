@@ -188,7 +188,8 @@ const linuxBundleInstaller = `#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${EUID}" -ne 0 ]]; then echo "Run as root (sudo ./install.sh)" >&2; exit 1; fi
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Install required system tools (iproute2, ca-certificates, certutil/NSS, xdg-utils) if missing.
+# Install required system tools across all major Linux package managers
+# (apt, dnf/yum, pacman, zypper, apk) so iproute2, CA trust, certutil/NSS, and xdg-open work.
 if command -v apt-get >/dev/null 2>&1; then
   MISSING=()
   command -v ip >/dev/null 2>&1 || MISSING+=(iproute2)
@@ -200,6 +201,14 @@ if command -v apt-get >/dev/null 2>&1; then
   fi
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y -q iproute ca-certificates nss-tools xdg-utils || true
+elif command -v yum >/dev/null 2>&1; then
+  yum install -y -q iproute ca-certificates nss-tools xdg-utils || true
+elif command -v pacman >/dev/null 2>&1; then
+  pacman -Sy --noconfirm --needed iproute2 ca-certificates nss xdg-utils || true
+elif command -v zypper >/dev/null 2>&1; then
+  zypper --non-interactive install -y iproute2 ca-certificates mozilla-nss-tools xdg-utils || true
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache iproute2 ca-certificates nss-tools xdg-utils || true
 fi
 install -d -m 0755 /usr/local/bin /etc/moderator-agent /etc/xdg/autostart /usr/local/share/ca-certificates
 [[ -f "${DIR}/moderator-agentd" ]] && install -m 0755 "${DIR}/moderator-agentd" /usr/local/bin/moderator-agentd
@@ -243,6 +252,8 @@ install -d -m 0755 /usr/local/bin "${APP}"
 install -m 0600 "${DIR}/agent.yaml" "${APP}/agent.yaml"
 install -m 0644 "${DIR}/moderator-ca.crt" "${APP}/moderator-ca.crt"
 security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${APP}/moderator-ca.crt" || true
+defaults write /Library/Preferences/org.mozilla.firefox EnterprisePoliciesEnabled -bool TRUE 2>/dev/null || true
+defaults write /Library/Preferences/org.mozilla.firefox Certificates -dict ImportEnterpriseRoots -bool TRUE 2>/dev/null || true
 install -m 0644 "${DIR}/com.school.moderator.agentd.plist" /Library/LaunchDaemons/
 install -m 0644 "${DIR}/com.school.moderator.tray.plist" /Library/LaunchAgents/
 launchctl bootstrap system /Library/LaunchDaemons/com.school.moderator.agentd.plist 2>/dev/null || true
@@ -260,6 +271,8 @@ const windowsBundleInstaller = "#Requires -RunAsAdministrator\r\n" +
 	"Copy-Item \"$Dir\\agent.yaml\" \"$DataDir\\agent.yaml\" -Force\r\n" +
 	"Copy-Item \"$Dir\\moderator-ca.crt\" \"$DataDir\\moderator-ca.crt\" -Force\r\n" +
 	"certutil -addstore -f \"Root\" \"$DataDir\\moderator-ca.crt\" | Out-Null\r\n" +
+	"New-Item -Path \"HKLM:\\SOFTWARE\\Policies\\Mozilla\\Firefox\\Certificates\" -Force | Out-Null\r\n" +
+	"Set-ItemProperty -Path \"HKLM:\\SOFTWARE\\Policies\\Mozilla\\Firefox\\Certificates\" -Name \"ImportEnterpriseRoots\" -Type DWord -Value 1\r\n" +
 	"if (Get-Service -Name \"ModeratorAgent\" -ErrorAction SilentlyContinue) { Stop-Service -Name \"ModeratorAgent\" -Force -ErrorAction SilentlyContinue; sc.exe delete \"ModeratorAgent\" | Out-Null }\r\n" +
 	"$binPath = '\"' + $InstallDir + '\\moderator-agentd.exe\" --config \"' + $DataDir + '\\agent.yaml\"'\r\n" +
 	"New-Service -Name \"ModeratorAgent\" -BinaryPathName $binPath -DisplayName \"Moderator School Web Filter Agent\" -StartupType Automatic | Out-Null\r\n" +

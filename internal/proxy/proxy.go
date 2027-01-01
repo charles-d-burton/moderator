@@ -545,7 +545,19 @@ func (s *Server) handleInspectedHTTP(w http.ResponseWriter, r *http.Request, sch
 		}
 	}
 
+	// Never feed non-HTML binary assets (images, fonts, CSS, JS, audio/video streams)
+	// to a text AI classifier once they have already passed Stage 1 Blacklist.
 	ct := resp.Header.Get("Content-Type")
+	if isStaticMediaContentType(ct) {
+		s.copyResponseHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		if len(bufBytes) > 0 {
+			_, _ = w.Write(bufBytes)
+		}
+		_, _ = io.Copy(w, resp.Body)
+		return
+	}
+
 	snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.aiCfg.MaxContentChars)
 	res := s.engine.EvaluateWithAI(r.Context(), snap)
 	s.engine.RecordAuditForStudent(r.Context(), clientIP, studentID, studentEmail, r.Method, domain, fullURL, res, time.Since(start))
@@ -740,6 +752,15 @@ func (s *Server) handleAsyncBrowserInspection(
 			}
 
 			ct := resp.Header.Get("Content-Type")
+			if isStaticMediaContentType(ct) {
+				return bgInspectOutcome{
+					res:       policy.Result{Action: policy.ActionAllow, Source: "static_asset", Category: "media"},
+					status:    resp.StatusCode,
+					headers:   resp.Header.Clone(),
+					body:      bufBytes,
+					truncated: truncated,
+				}
+			}
 			snap := ai.ExtractPage(fullURL, domain, ct, resp.StatusCode, inspectBody, s.aiCfg.MaxContentChars)
 			res := s.engine.EvaluateWithAI(bgCtx, snap)
 			s.engine.RecordAuditForStudent(bgCtx, clientIP, studentID, studentEmail, method, domain, fullURL, res, time.Since(start))
@@ -849,6 +870,24 @@ func (s *Server) tunnelRaw(clientConn net.Conn, targetAddr string) {
 		_, _ = io.Copy(clientConn, upstream)
 	})
 	wg.Wait()
+}
+
+func isStaticMediaContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	for _, prefix := range []string{"image/", "font/", "audio/", "video/"} {
+		if strings.HasPrefix(ct, prefix) {
+			return true
+		}
+	}
+	switch ct {
+	case "text/css", "text/javascript", "application/javascript", "application/x-javascript",
+		"application/font-woff", "application/font-woff2", "application/wasm", "application/octet-stream":
+		return true
+	}
+	return false
 }
 
 func isLikelySubresource(r *http.Request) bool {

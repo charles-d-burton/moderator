@@ -209,6 +209,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/ai/config", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleGetAIConfig)))
 	s.mux.Handle("PUT /api/ai/config", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleUpdateAIConfig)))
 	s.mux.Handle("POST /api/ai/test", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleTestAI)))
+	s.mux.Handle("GET /api/traffic/policy", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleGetTrafficPolicy)))
+	s.mux.Handle("PUT /api/traffic/policy", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleUpdateTrafficPolicy)))
 	s.mux.Handle("GET /api/users", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleListUsers)))
 	s.mux.Handle("POST /api/users", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleCreateUser)))
 	s.mux.Handle("DELETE /api/users/{id}", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleDeleteUser)))
@@ -1211,6 +1213,41 @@ func (s *Server) handleTestAI(w http.ResponseWriter, r *http.Request) {
 		"decision":   dec,
 		"latency_ms": time.Since(start).Milliseconds(),
 	})
+}
+
+func (s *Server) handleGetTrafficPolicy(w http.ResponseWriter, _ *http.Request) {
+	var pol config.TrafficPolicy
+	if s.ebpfCtrl != nil {
+		pol = s.ebpfCtrl.TrafficPolicy()
+	} else {
+		pol = config.Default().EBPF.Traffic
+	}
+	if pol.PortRules == nil {
+		pol.PortRules = []config.PortRule{}
+	}
+	writeJSON(w, http.StatusOK, pol)
+}
+
+func (s *Server) handleUpdateTrafficPolicy(w http.ResponseWriter, r *http.Request) {
+	var pol config.TrafficPolicy
+	if err := json.NewDecoder(r.Body).Decode(&pol); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if s.ebpfCtrl != nil {
+		if err := s.ebpfCtrl.ApplyTrafficPolicy(pol); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		pol = s.ebpfCtrl.TrafficPolicy()
+	}
+	if pol.PortRules == nil {
+		pol.PortRules = []config.PortRule{}
+	}
+	if raw, err := json.Marshal(pol); err == nil {
+		_ = s.store.SetSetting(r.Context(), "traffic_policy", string(raw))
+	}
+	writeJSON(w, http.StatusOK, pol)
 }
 
 func defaultModelForProvider(provider string) string {
