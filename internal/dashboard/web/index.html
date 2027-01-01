@@ -966,6 +966,7 @@
           <div class="row" style="margin-top:0.85rem">
             <button class="btn" onclick="saveAI()">Save AI Settings</button>
             <button class="btn sec" onclick="testAI()">Test AI Now</button>
+            <button class="btn sec" onclick="clearAICache()">Clear Cached Verdicts</button>
             <span id="aiStatus" style="color:var(--md-sys-color-secondary);font-size:0.86rem;font-weight:500"></span>
           </div>
         </div>
@@ -1503,6 +1504,21 @@ async function testAI() {
   } catch (err) {
     st.style.color = "var(--md-sys-color-error)";
     st.textContent = "AI test failed: " + err.message;
+  }
+}
+
+async function clearAICache() {
+  const st = document.getElementById("aiStatus");
+  st.style.color = "var(--md-sys-color-on-surface-variant)";
+  st.textContent = "Clearing cached AI verdicts...";
+  try {
+    const res = await api("/api/verdicts/clear", {method: "POST"});
+    st.style.color = "var(--md-sys-color-secondary)";
+    st.textContent = `Cleared ${res.cleared} cached AI verdicts (teacher overrides preserved).`;
+    loadOverview();
+  } catch (err) {
+    st.style.color = "var(--md-sys-color-error)";
+    st.textContent = "Failed: " + err.message;
   }
 }
 

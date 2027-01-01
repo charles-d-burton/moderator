@@ -935,6 +935,17 @@ func (s *Store) DeleteVerdict(ctx context.Context, urlKey string) error {
 	return err
 }
 
+// ClearAIVerdicts removes all cached AI / pre-filter verdicts from the persistent
+// store while preserving explicit teacher_override decisions.
+func (s *Store) ClearAIVerdicts(ctx context.Context) (int64, error) {
+	res, err := s.exec(ctx, `DELETE FROM verdicts WHERE source != 'teacher_override'`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // ListActiveVerdicts loads unexpired verdicts up to limit to pre-warm the lock-free L1 cache on startup.
 func (s *Store) ListActiveVerdicts(ctx context.Context, limit int) ([]Verdict, error) {
 	if limit <= 0 || limit > 16384 {

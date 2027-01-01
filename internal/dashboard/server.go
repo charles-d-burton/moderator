@@ -209,6 +209,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/ai/config", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleGetAIConfig)))
 	s.mux.Handle("PUT /api/ai/config", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleUpdateAIConfig)))
 	s.mux.Handle("POST /api/ai/test", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleTestAI)))
+	s.mux.Handle("POST /api/verdicts/clear", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleClearVerdicts)))
 	s.mux.Handle("GET /api/traffic/policy", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleGetTrafficPolicy)))
 	s.mux.Handle("PUT /api/traffic/policy", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleUpdateTrafficPolicy)))
 	s.mux.Handle("GET /api/users", s.authMgr.RequireAdmin(http.HandlerFunc(s.handleListUsers)))
@@ -1131,6 +1132,7 @@ func (s *Server) handleGetAIConfig(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 	cur := s.inspector.Config()
 	prevProvider := strings.ToLower(strings.TrimSpace(cur.Provider))
+	prevModel := strings.ToLower(strings.TrimSpace(cur.Model))
 	var body struct {
 		Provider          string `json:"provider"`
 		Model             string `json:"model"`
@@ -1207,7 +1209,9 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 	if raw, err := json.Marshal(cur); err == nil {
 		_ = s.store.SetSetting(r.Context(), "ai_config", string(raw))
 	}
-	if cur.Provider != prevProvider {
+	var clearedVerdicts int64
+	if cur.Provider != prevProvider || strings.ToLower(strings.TrimSpace(cur.Model)) != prevModel {
+		clearedVerdicts, _ = s.store.ClearAIVerdicts(r.Context())
 		s.engine.InvalidateCache("")
 	}
 	s.logger.Info("AI inspector updated via portal",
@@ -1218,6 +1222,7 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		"local_pre_filter", cur.LocalPreFilterEnabled(),
 		"max_calls_per_minute", cur.MaxCallsPerMinute,
 		"daily_token_budget", cur.DailyTokenBudget,
+		"cleared_verdicts", clearedVerdicts,
 	)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"active_name":          s.inspector.Name(),
@@ -1228,7 +1233,19 @@ func (s *Server) handleUpdateAIConfig(w http.ResponseWriter, r *http.Request) {
 		"local_pre_filter":     cur.LocalPreFilterEnabled(),
 		"max_calls_per_minute": cur.MaxCallsPerMinute,
 		"daily_token_budget":   cur.DailyTokenBudget,
+		"cleared_verdicts":     clearedVerdicts,
 	})
+}
+
+func (s *Server) handleClearVerdicts(w http.ResponseWriter, r *http.Request) {
+	cleared, err := s.store.ClearAIVerdicts(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.engine.InvalidateCache("")
+	s.logger.Info("cleared cached AI verdicts via portal", "cleared", cleared)
+	writeJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }
 
 func (s *Server) handleTestAI(w http.ResponseWriter, r *http.Request) {
