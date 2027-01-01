@@ -72,8 +72,12 @@ echo "[0/4] Detected gateway mode: ${NIC_MODE}"
 echo "[1/4] Enabling Linux IPv4 + IPv6 forwarding, disabling rp_filter and ICMP redirects on ${LAN_IFACE}..."
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
+# Disable IPv4 reverse-path filtering on all/default/lo/LAN_IFACE — critical for IPv4 TPROXY
+# when TC eBPF sets fwmark=1 (otherwise fib_validate_source drops IPv4 SYNs as martian sources!).
 sysctl -w "net.ipv4.conf.${LAN_IFACE}.rp_filter=0" >/dev/null
 sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
+sysctl -w net.ipv4.conf.lo.rp_filter=0 >/dev/null
 # Critical for single-NIC (LAN_IFACE == WAN_IFACE): prevent Linux from telling
 # student devices to bypass Moderator via ICMP Redirects.
 sysctl -w net.ipv4.conf.all.send_redirects=0 >/dev/null
@@ -81,12 +85,13 @@ sysctl -w net.ipv4.conf.default.send_redirects=0 >/dev/null
 sysctl -w "net.ipv4.conf.${LAN_IFACE}.send_redirects=0" >/dev/null
 
 echo "[2/4] Configuring dual-stack (IPv4 + IPv6) policy routing for eBPF fwmark=${PROXY_MARK} -> table ${ROUTE_TABLE}..."
-ip -4 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
-ip -4 rule add fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}"
+# Use pref 100 so Moderator's TPROXY policy route always takes priority over Tailscale (5210..5270) and main.
+while ip -4 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null; do :; done
+ip -4 rule add pref 100 fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}"
 ip -4 route replace local 0.0.0.0/0 dev lo table "${ROUTE_TABLE}"
 
-ip -6 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
-ip -6 rule add fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
+while ip -6 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null; do :; done
+ip -6 rule add pref 100 fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
 ip -6 route replace local ::/0 dev lo table "${ROUTE_TABLE}" 2>/dev/null || true
 
 echo "[3/4] Configuring dual-stack nftables TPROXY delivery + WAN NAT masquerading..."
@@ -107,6 +112,11 @@ table inet moderator {
         meta nfproto ipv6 iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 counter tproxy ip6 to :${HTTPS_TPROXY_PORT} accept
     }
 
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} accept
+    }
+
     chain forward {
         type filter hook forward priority filter; policy accept;
         ct state established,related accept
@@ -120,11 +130,14 @@ table inet moderator {
 }
 EOF
 
-# If Docker is installed, ensure DOCKER-USER allows forwarded traffic from LAN_IFACE (e.g. wg0)
-# so non-web traffic allowed by Moderator's Traffic Controls isn't silently dropped by Docker.
-if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
-  iptables -C DOCKER-USER -i "${LAN_IFACE}" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -i "${LAN_IFACE}" -j ACCEPT
-  iptables -C DOCKER-USER -o "${LAN_IFACE}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -o "${LAN_IFACE}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+# Ensure iptables (UFW / Docker / Tailscale hosts) allows TPROXY-marked INPUT packets
+# and forwarded traffic from LAN_IFACE (e.g. wg0).
+if command -v iptables >/dev/null 2>&1; then
+  iptables -C INPUT -i "${LAN_IFACE}" -m mark --mark "${PROXY_MARK}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "${LAN_IFACE}" -m mark --mark "${PROXY_MARK}" -j ACCEPT
+  if iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+    iptables -C DOCKER-USER -i "${LAN_IFACE}" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -i "${LAN_IFACE}" -j ACCEPT
+    iptables -C DOCKER-USER -o "${LAN_IFACE}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -o "${LAN_IFACE}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  fi
 fi
 
 echo "[4/4] Done! (${NIC_MODE})"

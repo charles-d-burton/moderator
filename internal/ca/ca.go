@@ -423,9 +423,10 @@ func (a *Authority) mintLeaf(host string, upstreamLeaf *x509.Certificate) (*tls.
 // mirrored from the verified upstream certificate, cleanly negotiating HTTP/1.1 inside TLS 1.3.
 func (a *Authority) TLSConfigForUpstream(fallbackHost string, upstreamLeaf *x509.Certificate) *tls.Config {
 	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		MaxVersion: tls.VersionTLS13,
-		NextProtos: []string{"http/1.1"},
+		MinVersion:             tls.VersionTLS12,
+		MaxVersion:             tls.VersionTLS13,
+		NextProtos:             []string{"http/1.1"},
+		SessionTicketsDisabled: true, // Prevent TLS 1.3 0-RTT early-data handshake failures on reconnect
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			h := hello.ServerName
 			if h == "" {

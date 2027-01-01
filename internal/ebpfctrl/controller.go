@@ -395,6 +395,10 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		statsMap:     coll.Maps["stats_map"],
 	})
 	c.flags.Or(flagActive)
+	// Ensure IPv4 reverse-path filtering is disabled on the attached interface so
+	// Linux fib_validate_source never drops TPROXY fwmark-routed IPv4 SYN packets
+	// as martian sources (especially when wg0 is recreated after gateway-setup.sh).
+	disableRPFilter(ifaceName, c.logger)
 
 	f := c.flags.Load()
 	c.logger.Info("eBPF fast-path attached",
@@ -406,6 +410,21 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 		"proxy_mark", mark,
 	)
 	return nil
+}
+
+func disableRPFilter(ifaceName string, logger *slog.Logger) {
+	for _, dev := range []string{"all", "default", "lo", ifaceName} {
+		p := "/proc/sys/net/ipv4/conf/" + dev + "/rp_filter"
+		cur, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(string(cur)) != "0" {
+			if err := os.WriteFile(p, []byte("0\n"), 0o644); err == nil {
+				logger.Info("disabled IPv4 rp_filter for TPROXY compatibility", "interface", dev, "previous", strings.TrimSpace(string(cur)))
+			}
+		}
+	}
 }
 
 func (c *Controller) consumeEvents(ctx context.Context, rb *ringbuf.Reader) {

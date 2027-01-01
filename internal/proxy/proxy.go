@@ -899,6 +899,7 @@ func (s *Server) writeBlockResponse(w http.ResponseWriter, rawURL, domain string
 func (s *Server) tunnelRaw(clientConn net.Conn, targetAddr string) {
 	upstream, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
 	if err != nil {
+		s.logger.Warn("direct TLS passthrough dial failed", "target", targetAddr, "err", err)
 		return
 	}
 	defer upstream.Close()
@@ -988,10 +989,14 @@ func isBrowserNoiseRequest(r *http.Request) bool {
 	switch p {
 	case "/favicon.ico", "/robots.txt", "/manifest.json", "/site.webmanifest", "/sitemap.xml",
 		"/generate_204", "/gen_204", "/success.txt", "/complete/search", "/api/v1/suggest",
-		"/csp-report", "/beacon", "/ping", "/.well-known/security.txt":
+		"/csp-report", "/beacon", "/ping", "/log", "/.well-known/security.txt":
 		return true
 	}
-	if strings.HasSuffix(p, "/generate_204") || strings.HasSuffix(p, "/complete/search") || strings.HasSuffix(p, "/suggest") {
+	if strings.HasPrefix(p, "/$rpc/") ||
+		strings.HasSuffix(p, "/generate_204") ||
+		strings.HasSuffix(p, "/complete/search") ||
+		strings.HasSuffix(p, "/suggest") ||
+		strings.HasSuffix(p, "/ping") {
 		return true
 	}
 	return false
