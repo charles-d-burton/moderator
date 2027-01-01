@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/charles-d-burton/moderator/internal/ai"
 	"github.com/charles-d-burton/moderator/internal/auth"
@@ -36,6 +37,7 @@ func main() {
 		dnsAddr       = flag.String("dns-addr", "", "DNS filter listen address (overrides config)")
 		aiProvider    = flag.String("ai-provider", "", "AI provider: heuristic, ollama, openai, anthropic, gemini")
 		aiModel       = flag.String("ai-model", "", "AI model name (overrides config)")
+		dbDSN         = flag.String("db-dsn", "", "External database URL (postgres://... or mysql://...) for multi-server mode")
 	)
 	flag.Parse()
 
@@ -70,6 +72,9 @@ func main() {
 	if *aiModel != "" {
 		cfg.AI.Model = *aiModel
 	}
+	if *dbDSN != "" {
+		cfg.Database.DSN = *dbDSN
+	}
 	resolved := cfg.Resolve()
 	logger.Info("configuration resolved",
 		"public_url", resolved.PublicURL,
@@ -83,14 +88,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// 1. Open SQLite store
-	dbPath := filepath.Join(cfg.DataDir, "moderator.db")
-	st, err := store.Open(dbPath)
+	// 1. Open Database Store (local SQLite by default, or shared PostgreSQL/MySQL for multi-server HA)
+	dbDSNResolved := cfg.Database.DSN
+	if dbDSNResolved == "" {
+		dbDSNResolved = filepath.Join(cfg.DataDir, "moderator.db")
+	}
+	st, err := store.OpenWithConfig(store.Config{
+		Driver:              cfg.Database.Driver,
+		DSN:                 dbDSNResolved,
+		MaxOpenConns:        cfg.Database.MaxOpenConns,
+		MaxIdleConns:        cfg.Database.MaxIdleConns,
+		ConnMaxLifetimeSecs: cfg.Database.ConnMaxLifetimeSecs,
+	})
 	if err != nil {
-		logger.Error("failed opening SQLite store", "path", dbPath, "err", err)
+		logger.Error("failed opening database store", "dsn", store.RedactDSN(dbDSNResolved), "err", err)
 		os.Exit(1)
 	}
 	defer st.Close()
+	logger.Info("database ready", "dialect", st.Dialect(), "multi_server", st.IsShared(), "target", store.RedactDSN(dbDSNResolved))
 
 	// 2. Initialize Auth & RBAC (Local PBKDF2 + OIDC SSO for Google / Entra / Okta)
 	authMgr := auth.NewManager(cfg.Auth, cfg.Classroom, st, logger)
@@ -105,8 +120,10 @@ func main() {
 		logger.Warn("failed loading student registry", "err", err)
 	}
 
-	// 4. Load or generate School Root CA for TLS 1.3 inspection
-	authority, err := ca.LoadOrCreate(cfg.CA)
+	// 4. Load or generate School Root CA for TLS 1.3 inspection.
+	// In multi-server mode (Postgres/MySQL), automatically share one consistent Root CA
+	// via the shared database so every gateway node mints certs trusted by all students!
+	authority, err := loadOrCreateClusterCA(ctx, cfg.CA, st, logger)
 	if err != nil {
 		logger.Error("failed initializing Root CA", "err", err)
 		os.Exit(1)
@@ -195,6 +212,30 @@ func main() {
 		lists.StartBackgroundSync(ctx)
 	}
 
+	// 13. In multi-server shared-DB mode (PostgreSQL/MySQL), periodically sync rules,
+	// student device mappings, and WireGuard peers across all cluster nodes.
+	if st.IsShared() {
+		interval := time.Duration(cfg.Database.ClusterSyncSecs) * time.Second
+		if interval < 5*time.Second {
+			interval = 15 * time.Second
+		}
+		logger.Info("multi-server cluster sync enabled", "interval", interval.String(), "dialect", st.Dialect())
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					_ = lists.ReloadRules(ctx)
+					_ = classSvc.ReloadRegistry(ctx)
+					dashSrv.SyncWireGuardPeers(ctx)
+				}
+			}
+		}()
+	}
+
 	logger.Info("Moderator is running",
 		"proxy", cfg.Proxy.ExplicitAddr,
 		"portal", cfg.Dashboard.ListenAddr,
@@ -204,4 +245,33 @@ func main() {
 
 	<-ctx.Done()
 	logger.Info("shutting down Moderator...")
+}
+
+func loadOrCreateClusterCA(ctx context.Context, cfg config.CAConfig, st *store.Store, logger *slog.Logger) (*ca.Authority, error) {
+	if st.IsShared() {
+		certPEM, _ := st.GetSetting(ctx, "ca_cert_pem")
+		keyPEM, _ := st.GetSetting(ctx, "ca_key_pem")
+		if certPEM != "" && keyPEM != "" {
+			auth, err := ca.LoadFromPEM([]byte(certPEM), []byte(keyPEM))
+			if err == nil {
+				logger.Info("loaded shared School Root CA from cluster database", "dialect", st.Dialect())
+				return auth, nil
+			}
+			logger.Warn("failed loading cluster Root CA from DB; falling back to local CA", "err", err)
+		}
+	}
+
+	auth, err := ca.LoadOrCreate(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	if st.IsShared() {
+		if keyPEM, kerr := auth.KeyPEM(); kerr == nil {
+			_ = st.SetSetting(ctx, "ca_cert_pem", string(auth.CertPEM()))
+			_ = st.SetSetting(ctx, "ca_key_pem", string(keyPEM))
+			logger.Info("persisted School Root CA to shared cluster database for multi-server nodes")
+		}
+	}
+	return auth, nil
 }

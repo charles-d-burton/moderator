@@ -95,6 +95,45 @@ func LoadOrCreate(cfg config.CAConfig) (*Authority, error) {
 	return auth, nil
 }
 
+// LoadFromPEM constructs an Authority from in-memory PEM-encoded certificate and private key
+// (used when sharing a single School Root CA across multiple servers via Postgres/MySQL).
+func LoadFromPEM(certPEM, keyPEM []byte) (*Authority, error) {
+	cBlock, _ := pem.Decode(certPEM)
+	if cBlock == nil {
+		return nil, fmt.Errorf("failed decoding CA cert PEM")
+	}
+	cert, err := x509.ParseCertificate(cBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse CA cert: %w", err)
+	}
+	kBlock, _ := pem.Decode(keyPEM)
+	if kBlock == nil {
+		return nil, fmt.Errorf("failed decoding CA key PEM")
+	}
+	key, err := x509.ParseECPrivateKey(kBlock.Bytes)
+	if err != nil {
+		anyKey, pkErr := x509.ParsePKCS8PrivateKey(kBlock.Bytes)
+		if pkErr != nil {
+			return nil, fmt.Errorf("parse CA key: %w", err)
+		}
+		ecKey, ok := anyKey.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("CA private key is not ECDSA")
+		}
+		key = ecKey
+	}
+	return newAuthority(cert, key, certPEM), nil
+}
+
+// KeyPEM returns the PEM-encoded ECDSA private key for persisting in a shared district database.
+func (a *Authority) KeyPEM() ([]byte, error) {
+	der, err := x509.MarshalECPrivateKey(a.rootKey)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
+}
+
 func newAuthority(cert *x509.Certificate, key *ecdsa.PrivateKey, certPEM []byte) *Authority {
 	a := &Authority{
 		rootCert: cert,

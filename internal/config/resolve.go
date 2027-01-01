@@ -95,7 +95,17 @@ func (c *Config) Resolve() ResolveResult {
 	// 5. Auto-detect AI provider, model, and API key from env / local Ollama.
 	c.resolveAI()
 
-	// 6. Auto-resolve admin password, enrollment token & OIDC client secrets from standard env vars.
+	// 6. Auto-resolve database DSN, admin password, enrollment token & OIDC client secrets from env vars.
+	if c.Database.DSN == "" {
+		if v := os.Getenv("MODERATOR_DATABASE_URL"); v != "" {
+			c.Database.DSN = v
+		} else if v := os.Getenv("DATABASE_URL"); v != "" {
+			c.Database.DSN = v
+		}
+	}
+	if c.Database.ClusterSyncSecs <= 0 {
+		c.Database.ClusterSyncSecs = 15
+	}
 	if v := os.Getenv("MODERATOR_ADMIN_PASSWORD"); v != "" {
 		c.Auth.BootstrapAdmin.Password = v
 		c.Dashboard.Password = v

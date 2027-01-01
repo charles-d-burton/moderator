@@ -12,19 +12,32 @@ import (
 // Almost every field is optional: Config.Resolve() automatically detects
 // paths, LAN URL, DNS upstreams, gateway NIC, and AI provider at startup.
 type Config struct {
-	DataDir   string          `yaml:"data_dir"`
-	PublicURL string          `yaml:"public_url"` // Optional external URL for SSO callbacks & block-page review links (auto-detected if omitted)
-	EBPF      EBPFConfig      `yaml:"ebpf"`
-	DNS       DNSConfig       `yaml:"dns"`
-	Proxy     ProxyConfig     `yaml:"proxy"`
-	CA        CAConfig        `yaml:"ca"`
-	Blocklist BlocklistConfig `yaml:"blocklist"`
-	Policy    PolicyConfig    `yaml:"policy"`
-	AI        AIConfig        `yaml:"ai"`
+	DataDir   string             `yaml:"data_dir"`
+	PublicURL string             `yaml:"public_url"` // Optional external URL for SSO callbacks & block-page review links (auto-detected if omitted)
+	Database  DatabaseConfig     `yaml:"database"`   // Optional shared DB (postgres / mysql) for multi-server HA; defaults to local SQLite
+	EBPF      EBPFConfig         `yaml:"ebpf"`
+	DNS       DNSConfig          `yaml:"dns"`
+	Proxy     ProxyConfig        `yaml:"proxy"`
+	CA        CAConfig           `yaml:"ca"`
+	Blocklist BlocklistConfig    `yaml:"blocklist"`
+	Policy    PolicyConfig       `yaml:"policy"`
+	AI        AIConfig           `yaml:"ai"`
 	Auth      AuthConfig         `yaml:"auth"`
 	Classroom ClassroomConfig    `yaml:"classroom"`
 	Agents    AgentGatewayConfig `yaml:"agents"`
 	Dashboard DashboardConfig    `yaml:"dashboard"`
+}
+
+// DatabaseConfig configures the backing database. Omit for zero-config single-node
+// SQLite, or set dsn (or MODERATOR_DATABASE_URL) to a PostgreSQL / CockroachDB /
+// MySQL / MariaDB URL to run multiple Moderator servers simultaneously.
+type DatabaseConfig struct {
+	Driver              string `yaml:"driver"`                 // Optional: auto, sqlite, postgres, mysql
+	DSN                 string `yaml:"dsn"`                    // postgres://..., mysql://..., or empty for local SQLite
+	MaxOpenConns        int    `yaml:"max_open_conns"`         // Connection pool cap for Postgres/MySQL (default 25)
+	MaxIdleConns        int    `yaml:"max_idle_conns"`         // Idle pool size for Postgres/MySQL (default 10)
+	ConnMaxLifetimeSecs int    `yaml:"conn_max_lifetime_secs"` // Connection max lifetime in seconds (default 300)
+	ClusterSyncSecs     int    `yaml:"cluster_sync_secs"`      // Cross-node rule/student/peer refresh interval on shared DB (default 15s)
 }
 
 // AgentGatewayConfig configures optional endpoint agent enrollment (Option A:
@@ -178,6 +191,13 @@ type DashboardConfig struct {
 func Default() *Config {
 	return &Config{
 		DataDir: "./data",
+		Database: DatabaseConfig{
+			Driver:              "auto",
+			MaxOpenConns:        25,
+			MaxIdleConns:        10,
+			ConnMaxLifetimeSecs: 300,
+			ClusterSyncSecs:     15,
+		},
 		EBPF: EBPFConfig{
 			Enabled:       false,
 			Interface:     "auto",

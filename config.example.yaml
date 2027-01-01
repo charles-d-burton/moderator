@@ -13,9 +13,17 @@
 #   - Whitelist/Rules : managed live in the Teacher/Admin Portal
 # ============================================================================
 
-# Directory for SQLite database, generated School Root CA, and cached blocklists.
+# Directory for local SQLite DB (single-node), generated School Root CA, and cached blocklists.
 # Default: ./data
 data_dir: ./data
+
+# Optional shared external database for running multiple Moderator servers simultaneously (HA/cluster).
+# Omit for zero-config single-node SQLite, or set MODERATOR_DATABASE_URL / dsn to:
+#   - PostgreSQL / CockroachDB / Neon / Aurora PG : postgres://user:pass@db.school.edu:5432/moderator?sslmode=require
+#   - MySQL / MariaDB / Aurora MySQL / TiDB       : mysql://user:pass@db.school.edu:3306/moderator?tls=true
+# Shared-DB nodes automatically share the School Root CA, rules, AI verdicts, sessions, and WireGuard peers!
+# database:
+#   dsn: "postgres://moderator:secret@db.school.edu:5432/moderator?sslmode=require"
 
 # External URL students/teachers use to reach the portal (used for SSO callbacks
 # and the "Request Teacher Review" form on block pages).

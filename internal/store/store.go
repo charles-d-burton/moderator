@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
@@ -191,28 +193,80 @@ type Stats struct {
 }
 
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	dialect Dialect
 }
 
-// Open initializes a SQLite-backed store at dbPath (or ":memory:").
+// Open initializes a local SQLite store at dbPath (or ":memory:").
 func Open(dbPath string) (*Store, error) {
-	if dbPath != ":memory:" {
-		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-			return nil, fmt.Errorf("create db directory: %w", err)
+	return OpenWithConfig(Config{Driver: "sqlite", DSN: dbPath})
+}
+
+// OpenWithConfig opens a SQLite, PostgreSQL (or CockroachDB/Aurora PG/Neon),
+// or MySQL (or MariaDB/Aurora MySQL/TiDB) database for single-node or multi-server HA.
+func OpenWithConfig(cfg Config) (*Store, error) {
+	dialect, resolvedDSN, err := DetectDialect(cfg.Driver, cfg.DSN)
+	if err != nil {
+		return nil, err
+	}
+
+	var driverName, openDSN string
+	switch dialect {
+	case DialectSQLite:
+		driverName = "sqlite"
+		openDSN = resolvedDSN
+		if resolvedDSN != ":memory:" {
+			if err := os.MkdirAll(filepath.Dir(resolvedDSN), 0o755); err != nil {
+				return nil, fmt.Errorf("create db directory: %w", err)
+			}
+			openDSN = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", resolvedDSN)
+		}
+	case DialectPostgres:
+		driverName = "pgx"
+		openDSN = resolvedDSN
+	case DialectMySQL:
+		driverName = "mysql"
+		openDSN = resolvedDSN
+	default:
+		return nil, fmt.Errorf("unsupported dialect %q", dialect)
+	}
+
+	db, err := sql.Open(driverName, openDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open %s database: %w", dialect, err)
+	}
+
+	if dialect == DialectSQLite {
+		if resolvedDSN == ":memory:" {
+			db.SetMaxOpenConns(1)
+		}
+	} else {
+		maxOpen := cfg.MaxOpenConns
+		if maxOpen <= 0 {
+			maxOpen = 25
+		}
+		maxIdle := cfg.MaxIdleConns
+		if maxIdle <= 0 {
+			maxIdle = 10
+		}
+		lifetime := time.Duration(cfg.ConnMaxLifetimeSecs) * time.Second
+		if lifetime <= 0 {
+			lifetime = 5 * time.Minute
+		}
+		db.SetMaxOpenConns(maxOpen)
+		db.SetMaxIdleConns(maxIdle)
+		db.SetConnMaxLifetime(lifetime)
+
+		pingCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := db.PingContext(pingCtx)
+		cancel()
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("connect %s database (%s): %w", dialect, RedactDSN(resolvedDSN), err)
 		}
 	}
-	dsn := dbPath
-	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
-	}
-	if dbPath == ":memory:" {
-		db.SetMaxOpenConns(1)
-	}
-	s := &Store{db: db}
+
+	s := &Store{db: db, dialect: dialect}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -224,191 +278,63 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// Dialect returns the active SQL backend ("sqlite", "postgres", or "mysql").
+func (s *Store) Dialect() Dialect {
+	return s.dialect
+}
+
+// IsShared reports whether the store is backed by a multi-server external DB (Postgres/MySQL).
+func (s *Store) IsShared() bool {
+	return s.dialect == DialectPostgres || s.dialect == DialectMySQL
+}
+
+func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return s.db.ExecContext(ctx, rebindQuery(s.dialect, query), args...)
+}
+
+func (s *Store) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return s.db.QueryContext(ctx, rebindQuery(s.dialect, query), args...)
+}
+
+func (s *Store) queryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	return s.db.QueryRowContext(ctx, rebindQuery(s.dialect, query), args...)
+}
+
+func (s *Store) insertReturningID(ctx context.Context, query string, args ...any) (int64, error) {
+	if s.dialect == DialectPostgres {
+		var id int64
+		err := s.db.QueryRowContext(ctx, rebindQuery(s.dialect, query+" RETURNING id"), args...).Scan(&id)
+		return id, err
+	}
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
 func (s *Store) migrate() error {
-	schema := `
-	CREATE TABLE IF NOT EXISTS users (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		email TEXT NOT NULL UNIQUE,
-		name TEXT NOT NULL DEFAULT '',
-		role TEXT NOT NULL DEFAULT 'teacher',
-		auth_provider TEXT NOT NULL DEFAULT 'local',
-		external_sub TEXT NOT NULL DEFAULT '',
-		password_hash TEXT NOT NULL DEFAULT '',
-		active INTEGER NOT NULL DEFAULT 1,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	);
-
-	CREATE TABLE IF NOT EXISTS sessions (
-		token TEXT PRIMARY KEY,
-		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		expires_at DATETIME NOT NULL,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	);
-	CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
-
-	CREATE TABLE IF NOT EXISTS oauth_tokens (
-		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		provider TEXT NOT NULL,
-		access_token TEXT NOT NULL,
-		refresh_token TEXT NOT NULL DEFAULT '',
-		scope TEXT NOT NULL DEFAULT '',
-		expires_at DATETIME NOT NULL,
-		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		PRIMARY KEY (user_id, provider)
-	);
-
-	CREATE TABLE IF NOT EXISTS classrooms (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		external_id TEXT NOT NULL DEFAULT '',
-		source TEXT NOT NULL DEFAULT 'manual',
-		name TEXT NOT NULL,
-		section TEXT NOT NULL DEFAULT '',
-		description TEXT NOT NULL DEFAULT '',
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	);
-	CREATE UNIQUE INDEX IF NOT EXISTS idx_classrooms_source_ext ON classrooms(source, external_id) WHERE external_id != '';
-
-	CREATE TABLE IF NOT EXISTS students (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		email TEXT NOT NULL UNIQUE,
-		full_name TEXT NOT NULL DEFAULT '',
-		grade_level TEXT NOT NULL DEFAULT '',
-		device_ip TEXT NOT NULL DEFAULT '',
-		google_id TEXT NOT NULL DEFAULT '',
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	);
-	CREATE INDEX IF NOT EXISTS idx_students_ip ON students(device_ip);
-
-	CREATE TABLE IF NOT EXISTS classroom_teachers (
-		classroom_id INTEGER NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
-		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		PRIMARY KEY (classroom_id, user_id)
-	);
-
-	CREATE TABLE IF NOT EXISTS classroom_students (
-		classroom_id INTEGER NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
-		student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-		PRIMARY KEY (classroom_id, student_id)
-	);
-
-	CREATE TABLE IF NOT EXISTS rules (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		list_type TEXT NOT NULL,
-		pattern TEXT NOT NULL,
-		match_type TEXT NOT NULL DEFAULT 'domain',
-		notes TEXT NOT NULL DEFAULT '',
-		added_by TEXT NOT NULL DEFAULT 'system',
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		UNIQUE(list_type, pattern, match_type)
-	);
-
-	CREATE TABLE IF NOT EXISTS verdicts (
-		url_key TEXT PRIMARY KEY,
-		domain TEXT NOT NULL,
-		action TEXT NOT NULL,
-		source TEXT NOT NULL,
-		category TEXT NOT NULL DEFAULT '',
-		confidence REAL NOT NULL DEFAULT 0,
-		reason TEXT NOT NULL DEFAULT '',
-		scope TEXT NOT NULL DEFAULT 'page',
-		expires_at DATETIME NOT NULL,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	);
-	CREATE INDEX IF NOT EXISTS idx_verdicts_domain ON verdicts(domain);
-	CREATE INDEX IF NOT EXISTS idx_verdicts_expires ON verdicts(expires_at);
-
-	CREATE TABLE IF NOT EXISTS audit_logs (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		client_ip TEXT NOT NULL DEFAULT '',
-		student_id INTEGER NOT NULL DEFAULT 0,
-		student_email TEXT NOT NULL DEFAULT '',
-		method TEXT NOT NULL DEFAULT '',
-		domain TEXT NOT NULL,
-		url TEXT NOT NULL,
-		action TEXT NOT NULL,
-		source TEXT NOT NULL,
-		category TEXT NOT NULL DEFAULT '',
-		reason TEXT NOT NULL DEFAULT '',
-		confidence REAL NOT NULL DEFAULT 0,
-		latency_ms INTEGER NOT NULL DEFAULT 0
-	);
-	CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp DESC);
-	CREATE INDEX IF NOT EXISTS idx_audit_domain ON audit_logs(domain);
-	CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
-	CREATE INDEX IF NOT EXISTS idx_audit_student ON audit_logs(student_id);
-
-	CREATE TABLE IF NOT EXISTS review_requests (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		url TEXT NOT NULL,
-		domain TEXT NOT NULL,
-		student_id INTEGER NOT NULL DEFAULT 0,
-		student_email TEXT NOT NULL DEFAULT '',
-		student_note TEXT NOT NULL DEFAULT '',
-		client_ip TEXT NOT NULL DEFAULT '',
-		original_reason TEXT NOT NULL DEFAULT '',
-		status TEXT NOT NULL DEFAULT 'pending',
-		reviewed_by TEXT NOT NULL DEFAULT '',
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		reviewed_at DATETIME
-	);
-	CREATE INDEX IF NOT EXISTS idx_reviews_status ON review_requests(status, created_at DESC);
-	CREATE INDEX IF NOT EXISTS idx_reviews_student ON review_requests(student_id);
-
-	CREATE TABLE IF NOT EXISTS blocklist_feeds (
-		name TEXT PRIMARY KEY,
-		category TEXT NOT NULL DEFAULT 'custom',
-		description TEXT NOT NULL DEFAULT '',
-		url TEXT NOT NULL,
-		format TEXT NOT NULL DEFAULT 'domains',
-		enabled INTEGER NOT NULL DEFAULT 1,
-		entry_count INTEGER NOT NULL DEFAULT 0,
-		etag TEXT NOT NULL DEFAULT '',
-		last_modified TEXT NOT NULL DEFAULT '',
-		last_sync DATETIME,
-		last_error TEXT NOT NULL DEFAULT ''
-	);
-
-	CREATE TABLE IF NOT EXISTS settings (
-		key TEXT PRIMARY KEY,
-		value TEXT NOT NULL
-	);
-
-	CREATE TABLE IF NOT EXISTS device_peers (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		student_id INTEGER NOT NULL DEFAULT 0,
-		student_email TEXT NOT NULL DEFAULT '',
-		device_name TEXT NOT NULL DEFAULT '',
-		public_key TEXT NOT NULL UNIQUE,
-		tunnel_ip TEXT NOT NULL UNIQUE,
-		os TEXT NOT NULL DEFAULT '',
-		agent_version TEXT NOT NULL DEFAULT '',
-		last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-	);
-	CREATE INDEX IF NOT EXISTS idx_device_peers_student ON device_peers(student_id);
-	`
-	if _, err := s.db.Exec(schema); err != nil {
-		return fmt.Errorf("migrate schema: %w", err)
+	for _, stmt := range schemaStatements(s.dialect) {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate %s schema: %w", s.dialect, err)
+		}
 	}
 
-	// Safe additive column migrations for existing databases.
-	alterStmts := []string{
-		`ALTER TABLE audit_logs ADD COLUMN student_id INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE audit_logs ADD COLUMN student_email TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE review_requests ADD COLUMN student_id INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE review_requests ADD COLUMN student_email TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE blocklist_feeds ADD COLUMN category TEXT NOT NULL DEFAULT 'custom'`,
-		`ALTER TABLE blocklist_feeds ADD COLUMN description TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE blocklist_feeds ADD COLUMN etag TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE blocklist_feeds ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''`,
-	}
-	for _, stmt := range alterStmts {
-		_, _ = s.db.Exec(stmt) // ignore duplicate-column errors
+	// Safe additive column migrations for existing SQLite databases.
+	if s.dialect == DialectSQLite {
+		alterStmts := []string{
+			`ALTER TABLE audit_logs ADD COLUMN student_id INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE audit_logs ADD COLUMN student_email TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE review_requests ADD COLUMN student_id INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE review_requests ADD COLUMN student_email TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE blocklist_feeds ADD COLUMN category TEXT NOT NULL DEFAULT 'custom'`,
+			`ALTER TABLE blocklist_feeds ADD COLUMN description TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE blocklist_feeds ADD COLUMN etag TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE blocklist_feeds ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''`,
+		}
+		for _, stmt := range alterStmts {
+			_, _ = s.db.Exec(stmt)
+		}
 	}
 	return nil
 }
@@ -433,18 +359,35 @@ func (s *Store) UpsertUser(ctx context.Context, u User) (User, error) {
 	if u.Active {
 		active = 1
 	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO users (email, name, role, auth_provider, external_sub, password_hash, active, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(email) DO UPDATE SET
-			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE users.name END,
-			role = excluded.role,
-			auth_provider = excluded.auth_provider,
-			external_sub = CASE WHEN excluded.external_sub != '' THEN excluded.external_sub ELSE users.external_sub END,
-			password_hash = CASE WHEN excluded.password_hash != '' THEN excluded.password_hash ELSE users.password_hash END,
-			active = excluded.active,
-			updated_at = excluded.updated_at
-	`, u.Email, u.Name, string(u.Role), u.AuthProvider, u.ExternalSub, u.PasswordHash, active, now, now)
+
+	var err error
+	if s.dialect == DialectMySQL {
+		_, err = s.exec(ctx, `
+			INSERT INTO users (email, name, role, auth_provider, external_sub, password_hash, active, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				name = IF(VALUES(name) != '', VALUES(name), name),
+				role = VALUES(role),
+				auth_provider = VALUES(auth_provider),
+				external_sub = IF(VALUES(external_sub) != '', VALUES(external_sub), external_sub),
+				password_hash = IF(VALUES(password_hash) != '', VALUES(password_hash), password_hash),
+				active = VALUES(active),
+				updated_at = VALUES(updated_at)
+		`, u.Email, u.Name, string(u.Role), u.AuthProvider, u.ExternalSub, u.PasswordHash, active, now, now)
+	} else {
+		_, err = s.exec(ctx, `
+			INSERT INTO users (email, name, role, auth_provider, external_sub, password_hash, active, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(email) DO UPDATE SET
+				name = CASE WHEN excluded.name != '' THEN excluded.name ELSE users.name END,
+				role = excluded.role,
+				auth_provider = excluded.auth_provider,
+				external_sub = CASE WHEN excluded.external_sub != '' THEN excluded.external_sub ELSE users.external_sub END,
+				password_hash = CASE WHEN excluded.password_hash != '' THEN excluded.password_hash ELSE users.password_hash END,
+				active = excluded.active,
+				updated_at = excluded.updated_at
+		`, u.Email, u.Name, string(u.Role), u.AuthProvider, u.ExternalSub, u.PasswordHash, active, now, now)
+	}
 	if err != nil {
 		return u, err
 	}
@@ -457,7 +400,7 @@ func (s *Store) UpsertUser(ctx context.Context, u User) (User, error) {
 
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {
 	email = strings.TrimSpace(strings.ToLower(email))
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT id, email, name, role, auth_provider, external_sub, password_hash, active, created_at, updated_at
 		FROM users WHERE email = ?
 	`, email)
@@ -465,7 +408,7 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error)
 }
 
 func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT id, email, name, role, auth_provider, external_sub, password_hash, active, created_at, updated_at
 		FROM users WHERE id = ?
 	`, id)
@@ -473,7 +416,7 @@ func (s *Store) GetUserByID(ctx context.Context, id int64) (*User, error) {
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT id, email, name, role, auth_provider, external_sub, password_hash, active, created_at, updated_at
 		FROM users ORDER BY role ASC, email ASC
 	`)
@@ -497,7 +440,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	_, err := s.exec(ctx, `DELETE FROM users WHERE id = ?`, id)
 	return err
 }
 
@@ -519,14 +462,14 @@ func scanUser(row *sql.Row) (*User, error) {
 
 func (s *Store) CreateSession(ctx context.Context, sess Session) error {
 	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)
 	`, sess.Token, sess.UserID, sess.ExpiresAt.UTC(), now)
 	return err
 }
 
 func (s *Store) GetSessionWithUser(ctx context.Context, token string) (*Session, *User, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT s.token, s.user_id, s.expires_at, s.created_at,
 		       u.id, u.email, u.name, u.role, u.auth_provider, u.external_sub, u.password_hash, u.active, u.created_at, u.updated_at
 		FROM sessions s
@@ -553,13 +496,26 @@ func (s *Store) GetSessionWithUser(ctx context.Context, token string) (*Session,
 }
 
 func (s *Store) DeleteSession(ctx context.Context, token string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token = ?`, token)
+	_, err := s.exec(ctx, `DELETE FROM sessions WHERE token = ?`, token)
 	return err
 }
 
 func (s *Store) SaveOAuthToken(ctx context.Context, t OAuthToken) error {
 	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `
+	if s.dialect == DialectMySQL {
+		_, err := s.exec(ctx, `
+			INSERT INTO oauth_tokens (user_id, provider, access_token, refresh_token, scope, expires_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				access_token = VALUES(access_token),
+				refresh_token = IF(VALUES(refresh_token) != '', VALUES(refresh_token), refresh_token),
+				scope = VALUES(scope),
+				expires_at = VALUES(expires_at),
+				updated_at = VALUES(updated_at)
+		`, t.UserID, t.Provider, t.AccessToken, t.RefreshToken, t.Scope, t.ExpiresAt.UTC(), now)
+		return err
+	}
+	_, err := s.exec(ctx, `
 		INSERT INTO oauth_tokens (user_id, provider, access_token, refresh_token, scope, expires_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, provider) DO UPDATE SET
@@ -573,7 +529,7 @@ func (s *Store) SaveOAuthToken(ctx context.Context, t OAuthToken) error {
 }
 
 func (s *Store) GetOAuthToken(ctx context.Context, userID int64, provider string) (*OAuthToken, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT user_id, provider, access_token, refresh_token, scope, expires_at, updated_at
 		FROM oauth_tokens WHERE user_id = ? AND provider = ?
 	`, userID, provider)
@@ -603,9 +559,9 @@ func (s *Store) UpsertClassroom(ctx context.Context, c Classroom) (Classroom, er
 	now := time.Now().UTC()
 	if c.ExternalID != "" {
 		var existingID int64
-		err := s.db.QueryRowContext(ctx, `SELECT id FROM classrooms WHERE source = ? AND external_id = ?`, c.Source, c.ExternalID).Scan(&existingID)
+		err := s.queryRow(ctx, `SELECT id FROM classrooms WHERE source = ? AND external_id = ?`, c.Source, c.ExternalID).Scan(&existingID)
 		if err == nil && existingID > 0 {
-			_, err = s.db.ExecContext(ctx, `
+			_, err = s.exec(ctx, `
 				UPDATE classrooms SET name = ?, section = ?, description = ?, updated_at = ? WHERE id = ?
 			`, c.Name, c.Section, c.Description, now, existingID)
 			c.ID = existingID
@@ -613,23 +569,25 @@ func (s *Store) UpsertClassroom(ctx context.Context, c Classroom) (Classroom, er
 			return c, err
 		}
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertReturningID(ctx, `
 		INSERT INTO classrooms (external_id, source, name, section, description, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, c.ExternalID, c.Source, c.Name, c.Section, c.Description, now, now)
 	if err != nil {
 		return c, err
 	}
-	c.ID, _ = res.LastInsertId()
+	c.ID = id
 	c.CreatedAt = now
 	c.UpdatedAt = now
 	return c, nil
 }
 
 func (s *Store) AssignTeacherToClassroom(ctx context.Context, classroomID, userID int64) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO classroom_teachers (classroom_id, user_id) VALUES (?, ?)
-	`, classroomID, userID)
+	if s.dialect == DialectMySQL {
+		_, err := s.exec(ctx, `INSERT IGNORE INTO classroom_teachers (classroom_id, user_id) VALUES (?, ?)`, classroomID, userID)
+		return err
+	}
+	_, err := s.exec(ctx, `INSERT INTO classroom_teachers (classroom_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, classroomID, userID)
 	return err
 }
 
@@ -639,16 +597,30 @@ func (s *Store) UpsertStudent(ctx context.Context, st Student) (Student, error) 
 		return st, errors.New("student email is required")
 	}
 	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO students (email, full_name, grade_level, device_ip, google_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(email) DO UPDATE SET
-			full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE students.full_name END,
-			grade_level = CASE WHEN excluded.grade_level != '' THEN excluded.grade_level ELSE students.grade_level END,
-			device_ip = CASE WHEN excluded.device_ip != '' THEN excluded.device_ip ELSE students.device_ip END,
-			google_id = CASE WHEN excluded.google_id != '' THEN excluded.google_id ELSE students.google_id END,
-			updated_at = excluded.updated_at
-	`, st.Email, st.FullName, st.GradeLevel, strings.TrimSpace(st.DeviceIP), st.GoogleID, now, now)
+	var err error
+	if s.dialect == DialectMySQL {
+		_, err = s.exec(ctx, `
+			INSERT INTO students (email, full_name, grade_level, device_ip, google_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				full_name = IF(VALUES(full_name) != '', VALUES(full_name), full_name),
+				grade_level = IF(VALUES(grade_level) != '', VALUES(grade_level), grade_level),
+				device_ip = IF(VALUES(device_ip) != '', VALUES(device_ip), device_ip),
+				google_id = IF(VALUES(google_id) != '', VALUES(google_id), google_id),
+				updated_at = VALUES(updated_at)
+		`, st.Email, st.FullName, st.GradeLevel, strings.TrimSpace(st.DeviceIP), st.GoogleID, now, now)
+	} else {
+		_, err = s.exec(ctx, `
+			INSERT INTO students (email, full_name, grade_level, device_ip, google_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(email) DO UPDATE SET
+				full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE students.full_name END,
+				grade_level = CASE WHEN excluded.grade_level != '' THEN excluded.grade_level ELSE students.grade_level END,
+				device_ip = CASE WHEN excluded.device_ip != '' THEN excluded.device_ip ELSE students.device_ip END,
+				google_id = CASE WHEN excluded.google_id != '' THEN excluded.google_id ELSE students.google_id END,
+				updated_at = excluded.updated_at
+		`, st.Email, st.FullName, st.GradeLevel, strings.TrimSpace(st.DeviceIP), st.GoogleID, now, now)
+	}
 	if err != nil {
 		return st, err
 	}
@@ -660,7 +632,7 @@ func (s *Store) UpsertStudent(ctx context.Context, st Student) (Student, error) 
 }
 
 func (s *Store) GetStudentByEmail(ctx context.Context, email string) (*Student, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT id, email, full_name, grade_level, device_ip, google_id, created_at, updated_at
 		FROM students WHERE email = ?
 	`, strings.TrimSpace(strings.ToLower(email)))
@@ -676,9 +648,11 @@ func (s *Store) GetStudentByEmail(ctx context.Context, email string) (*Student, 
 }
 
 func (s *Store) EnrollStudent(ctx context.Context, classroomID, studentID int64) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO classroom_students (classroom_id, student_id) VALUES (?, ?)
-	`, classroomID, studentID)
+	if s.dialect == DialectMySQL {
+		_, err := s.exec(ctx, `INSERT IGNORE INTO classroom_students (classroom_id, student_id) VALUES (?, ?)`, classroomID, studentID)
+		return err
+	}
+	_, err := s.exec(ctx, `INSERT INTO classroom_students (classroom_id, student_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, classroomID, studentID)
 	return err
 }
 
@@ -686,14 +660,14 @@ func (s *Store) ListClassroomsForUser(ctx context.Context, u User) ([]Classroom,
 	var rows *sql.Rows
 	var err error
 	if u.Role == RoleAdmin {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.query(ctx, `
 			SELECT c.id, c.external_id, c.source, c.name, c.section, c.description, c.created_at, c.updated_at,
 			       (SELECT COUNT(*) FROM classroom_students cs WHERE cs.classroom_id = c.id),
 			       (SELECT COUNT(*) FROM classroom_teachers ct WHERE ct.classroom_id = c.id)
 			FROM classrooms c ORDER BY c.name ASC
 		`)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.query(ctx, `
 			SELECT c.id, c.external_id, c.source, c.name, c.section, c.description, c.created_at, c.updated_at,
 			       (SELECT COUNT(*) FROM classroom_students cs WHERE cs.classroom_id = c.id),
 			       (SELECT COUNT(*) FROM classroom_teachers ct WHERE ct.classroom_id = c.id)
@@ -723,14 +697,14 @@ func (s *Store) ListStudentsForUser(ctx context.Context, u User, classroomID int
 	var err error
 	switch {
 	case classroomID > 0 && u.Role == RoleAdmin:
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.query(ctx, `
 			SELECT s.id, s.email, s.full_name, s.grade_level, s.device_ip, s.google_id, s.created_at, s.updated_at
 			FROM students s
 			JOIN classroom_students cs ON cs.student_id = s.id
 			WHERE cs.classroom_id = ? ORDER BY s.full_name ASC, s.email ASC
 		`, classroomID)
 	case classroomID > 0:
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.query(ctx, `
 			SELECT s.id, s.email, s.full_name, s.grade_level, s.device_ip, s.google_id, s.created_at, s.updated_at
 			FROM students s
 			JOIN classroom_students cs ON cs.student_id = s.id
@@ -739,12 +713,12 @@ func (s *Store) ListStudentsForUser(ctx context.Context, u User, classroomID int
 			ORDER BY s.full_name ASC, s.email ASC
 		`, classroomID, u.ID)
 	case u.Role == RoleAdmin:
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.query(ctx, `
 			SELECT id, email, full_name, grade_level, device_ip, google_id, created_at, updated_at
 			FROM students ORDER BY full_name ASC, email ASC
 		`)
 	default:
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.query(ctx, `
 			SELECT DISTINCT s.id, s.email, s.full_name, s.grade_level, s.device_ip, s.google_id, s.created_at, s.updated_at
 			FROM students s
 			JOIN classroom_students cs ON cs.student_id = s.id
@@ -774,7 +748,7 @@ func (s *Store) ListAllStudents(ctx context.Context) ([]Student, error) {
 
 func (s *Store) TeacherHasStudent(ctx context.Context, teacherUserID, studentID int64) (bool, error) {
 	var cnt int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT COUNT(*) FROM classroom_students cs
 		JOIN classroom_teachers ct ON ct.classroom_id = cs.classroom_id
 		WHERE ct.user_id = ? AND cs.student_id = ?
@@ -784,7 +758,7 @@ func (s *Store) TeacherHasStudent(ctx context.Context, teacherUserID, studentID 
 
 func (s *Store) TeacherOwnsClassroom(ctx context.Context, teacherUserID, classroomID int64) (bool, error) {
 	var cnt int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT COUNT(*) FROM classroom_teachers WHERE user_id = ? AND classroom_id = ?
 	`, teacherUserID, classroomID).Scan(&cnt)
 	return cnt > 0, err
@@ -814,24 +788,33 @@ func (s *Store) AddRule(ctx context.Context, r Rule) (Rule, error) {
 		r.AddedBy = "teacher"
 	}
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO rules (list_type, pattern, match_type, notes, added_by, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(list_type, pattern, match_type) DO UPDATE SET
-			notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE rules.notes END
-	`, string(r.ListType), r.Pattern, string(r.MatchType), r.Notes, r.AddedBy, now)
+	var err error
+	if s.dialect == DialectMySQL {
+		_, err = s.exec(ctx, `
+			INSERT INTO rules (list_type, pattern, match_type, notes, added_by, created_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				notes = IF(VALUES(notes) != '', VALUES(notes), notes)
+		`, string(r.ListType), r.Pattern, string(r.MatchType), r.Notes, r.AddedBy, now)
+	} else {
+		_, err = s.exec(ctx, `
+			INSERT INTO rules (list_type, pattern, match_type, notes, added_by, created_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(list_type, pattern, match_type) DO UPDATE SET
+				notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE rules.notes END
+		`, string(r.ListType), r.Pattern, string(r.MatchType), r.Notes, r.AddedBy, now)
+	}
 	if err != nil {
 		return r, err
 	}
-	if id, err := res.LastInsertId(); err == nil && id > 0 {
-		r.ID = id
-	}
+	_ = s.queryRow(ctx, `SELECT id FROM rules WHERE list_type = ? AND pattern = ? AND match_type = ?`,
+		string(r.ListType), r.Pattern, string(r.MatchType)).Scan(&r.ID)
 	r.CreatedAt = now
 	return r, nil
 }
 
 func (s *Store) DeleteRule(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM rules WHERE id = ?`, id)
+	_, err := s.exec(ctx, `DELETE FROM rules WHERE id = ?`, id)
 	return err
 }
 
@@ -839,9 +822,9 @@ func (s *Store) ListRules(ctx context.Context, listType ListType) ([]Rule, error
 	var rows *sql.Rows
 	var err error
 	if listType == "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, list_type, pattern, match_type, notes, added_by, created_at FROM rules ORDER BY created_at DESC, id DESC`)
+		rows, err = s.query(ctx, `SELECT id, list_type, pattern, match_type, notes, added_by, created_at FROM rules ORDER BY created_at DESC, id DESC`)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, list_type, pattern, match_type, notes, added_by, created_at FROM rules WHERE list_type = ? ORDER BY created_at DESC, id DESC`, string(listType))
+		rows, err = s.query(ctx, `SELECT id, list_type, pattern, match_type, notes, added_by, created_at FROM rules WHERE list_type = ? ORDER BY created_at DESC, id DESC`, string(listType))
 	}
 	if err != nil {
 		return nil, err
@@ -863,7 +846,7 @@ func (s *Store) ListRules(ctx context.Context, listType ListType) ([]Rule, error
 }
 
 func (s *Store) GetVerdict(ctx context.Context, urlKey string) (*Verdict, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT url_key, domain, action, source, category, confidence, reason, scope, expires_at, created_at, updated_at
 		FROM verdicts
 		WHERE url_key = ? AND expires_at > ?
@@ -889,7 +872,24 @@ func (s *Store) SaveVerdict(ctx context.Context, v Verdict) error {
 	if v.Scope == "" {
 		v.Scope = "page"
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if s.dialect == DialectMySQL {
+		_, err := s.exec(ctx, `
+			INSERT INTO verdicts (url_key, domain, action, source, category, confidence, reason, scope, expires_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				domain = VALUES(domain),
+				action = VALUES(action),
+				source = VALUES(source),
+				category = VALUES(category),
+				confidence = VALUES(confidence),
+				reason = VALUES(reason),
+				scope = VALUES(scope),
+				expires_at = VALUES(expires_at),
+				updated_at = VALUES(updated_at)
+		`, v.URLKey, v.Domain, v.Action, v.Source, v.Category, v.Confidence, v.Reason, v.Scope, v.ExpiresAt.UTC(), v.CreatedAt.UTC(), v.UpdatedAt.UTC())
+		return err
+	}
+	_, err := s.exec(ctx, `
 		INSERT INTO verdicts (url_key, domain, action, source, category, confidence, reason, scope, expires_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(url_key) DO UPDATE SET
@@ -910,7 +910,7 @@ func (s *Store) ListVerdicts(ctx context.Context, limit int) ([]Verdict, error) 
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT url_key, domain, action, source, category, confidence, reason, scope, expires_at, created_at, updated_at
 		FROM verdicts ORDER BY updated_at DESC LIMIT ?
 	`, limit)
@@ -931,7 +931,7 @@ func (s *Store) ListVerdicts(ctx context.Context, limit int) ([]Verdict, error) 
 }
 
 func (s *Store) DeleteVerdict(ctx context.Context, urlKey string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM verdicts WHERE url_key = ?`, urlKey)
+	_, err := s.exec(ctx, `DELETE FROM verdicts WHERE url_key = ?`, urlKey)
 	return err
 }
 
@@ -940,7 +940,7 @@ func (s *Store) ListActiveVerdicts(ctx context.Context, limit int) ([]Verdict, e
 	if limit <= 0 || limit > 16384 {
 		limit = 4096
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT url_key, domain, action, source, category, confidence, reason, scope, expires_at, created_at, updated_at
 		FROM verdicts
 		WHERE expires_at > ?
@@ -965,7 +965,7 @@ func (s *Store) ListActiveVerdicts(ctx context.Context, limit int) ([]Verdict, e
 // DomainVerdictCounts returns (allowedPageCount, blockedPageCount) among active
 // page-level verdicts for domain, used to safely auto-promote consistently educational domains.
 func (s *Store) DomainVerdictCounts(ctx context.Context, domain string) (allowed int, blocked int, err error) {
-	err = s.db.QueryRowContext(ctx, `
+	err = s.queryRow(ctx, `
 		SELECT
 			COALESCE(SUM(CASE WHEN action = 'allow' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN action = 'block' THEN 1 ELSE 0 END), 0)
@@ -979,7 +979,7 @@ func (s *Store) LogAudit(ctx context.Context, e AuditEntry) error {
 	if e.Timestamp.IsZero() {
 		e.Timestamp = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO audit_logs (timestamp, client_ip, student_id, student_email, method, domain, url, action, source, category, reason, confidence, latency_ms)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, e.Timestamp.UTC(), e.ClientIP, e.StudentID, e.StudentEmail, e.Method, e.Domain, e.URL, e.Action, e.Source, e.Category, e.Reason, e.Confidence, e.LatencyMs)
@@ -1016,8 +1016,8 @@ func (s *Store) ListAuditLogsScoped(ctx context.Context, viewer User, filterActi
 		args = append(args, filterSource)
 	}
 	if query != "" {
-		clauses = append(clauses, "(a.domain LIKE ? OR a.url LIKE ? OR a.reason LIKE ? OR a.category LIKE ? OR a.student_email LIKE ?)")
-		q := "%" + query + "%"
+		clauses = append(clauses, "(LOWER(a.domain) LIKE ? OR LOWER(a.url) LIKE ? OR LOWER(a.reason) LIKE ? OR LOWER(a.category) LIKE ? OR LOWER(a.student_email) LIKE ?)")
+		q := "%" + strings.ToLower(query) + "%"
 		args = append(args, q, q, q, q, q)
 	}
 
@@ -1028,7 +1028,7 @@ func (s *Store) ListAuditLogsScoped(ctx context.Context, viewer User, filterActi
 	qStr += " ORDER BY a.id DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, qStr, args...)
+	rows, err := s.query(ctx, qStr, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1053,14 +1053,14 @@ func (s *Store) CreateReviewRequest(ctx context.Context, r ReviewRequest) (Revie
 	now := time.Now().UTC()
 	r.Status = "pending"
 	r.CreatedAt = now
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertReturningID(ctx, `
 		INSERT INTO review_requests (url, domain, student_id, student_email, student_note, client_ip, original_reason, status, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
 	`, r.URL, r.Domain, r.StudentID, r.StudentEmail, r.StudentNote, r.ClientIP, r.OriginalReason, now)
 	if err != nil {
 		return r, err
 	}
-	r.ID, _ = res.LastInsertId()
+	r.ID = id
 	return r, nil
 }
 
@@ -1089,7 +1089,7 @@ func (s *Store) ListReviewRequestsScoped(ctx context.Context, viewer User, statu
 	qStr += " ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, qStr, args...)
+	rows, err := s.query(ctx, qStr, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1116,7 +1116,7 @@ func (s *Store) ListReviewRequests(ctx context.Context, status string, limit int
 }
 
 func (s *Store) GetReviewRequest(ctx context.Context, id int64) (*ReviewRequest, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT id, url, domain, student_id, student_email, student_note, client_ip, original_reason, status, reviewed_by, created_at, reviewed_at
 		FROM review_requests WHERE id = ?
 	`, id)
@@ -1138,7 +1138,7 @@ func (s *Store) GetReviewRequest(ctx context.Context, id int64) (*ReviewRequest,
 
 func (s *Store) ResolveReviewRequest(ctx context.Context, id int64, status, reviewedBy string) error {
 	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		UPDATE review_requests SET status = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?
 	`, status, reviewedBy, now, id)
 	return err
@@ -1156,7 +1156,25 @@ func (s *Store) UpsertFeedStatus(ctx context.Context, f FeedStatus) error {
 	if f.Category == "" {
 		f.Category = "custom"
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if s.dialect == DialectMySQL {
+		_, err := s.exec(ctx, `
+			INSERT INTO blocklist_feeds (name, category, description, url, format, enabled, entry_count, etag, last_modified, last_sync, last_error)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				category = IF(VALUES(category) != '', VALUES(category), category),
+				description = IF(VALUES(description) != '', VALUES(description), description),
+				url = VALUES(url),
+				format = VALUES(format),
+				enabled = VALUES(enabled),
+				entry_count = VALUES(entry_count),
+				etag = IF(VALUES(etag) != '', VALUES(etag), etag),
+				last_modified = IF(VALUES(last_modified) != '', VALUES(last_modified), last_modified),
+				last_sync = COALESCE(VALUES(last_sync), last_sync),
+				last_error = VALUES(last_error)
+		`, f.Name, f.Category, f.Description, f.URL, f.Format, enabled, f.EntryCount, f.ETag, f.LastModified, lastSync, f.LastError)
+		return err
+	}
+	_, err := s.exec(ctx, `
 		INSERT INTO blocklist_feeds (name, category, description, url, format, enabled, entry_count, etag, last_modified, last_sync, last_error)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
@@ -1184,7 +1202,22 @@ func (s *Store) SeedFeed(ctx context.Context, f FeedStatus) error {
 	if f.Category == "" {
 		f.Category = "custom"
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if s.dialect == DialectMySQL {
+		_, err := s.exec(ctx, `
+			INSERT INTO blocklist_feeds (name, category, description, url, format, enabled, last_error)
+			VALUES (?, ?, ?, ?, ?, ?, '')
+			ON DUPLICATE KEY UPDATE
+				category = VALUES(category),
+				description = VALUES(description),
+				format = VALUES(format),
+				etag = IF(url != VALUES(url), '', etag),
+				last_modified = IF(url != VALUES(url), '', last_modified),
+				last_error = IF(url != VALUES(url), '', last_error),
+				url = VALUES(url)
+		`, f.Name, f.Category, f.Description, f.URL, f.Format, enabled)
+		return err
+	}
+	_, err := s.exec(ctx, `
 		INSERT INTO blocklist_feeds (name, category, description, url, format, enabled)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
@@ -1204,7 +1237,7 @@ func (s *Store) SetFeedEnabled(ctx context.Context, name string, enabled bool) e
 	if enabled {
 		v = 1
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE blocklist_feeds SET enabled = ? WHERE name = ?`, v, name)
+	_, err := s.exec(ctx, `UPDATE blocklist_feeds SET enabled = ? WHERE name = ?`, v, name)
 	return err
 }
 
@@ -1213,17 +1246,17 @@ func (s *Store) SetCategoryEnabled(ctx context.Context, category string, enabled
 	if enabled {
 		v = 1
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE blocklist_feeds SET enabled = ? WHERE category = ?`, v, category)
+	_, err := s.exec(ctx, `UPDATE blocklist_feeds SET enabled = ? WHERE category = ?`, v, category)
 	return err
 }
 
 func (s *Store) DeleteFeed(ctx context.Context, name string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM blocklist_feeds WHERE name = ?`, name)
+	_, err := s.exec(ctx, `DELETE FROM blocklist_feeds WHERE name = ?`, name)
 	return err
 }
 
 func (s *Store) ListFeedStatuses(ctx context.Context) ([]FeedStatus, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT name, category, description, url, format, enabled, entry_count, etag, last_modified, last_sync, last_error
 		FROM blocklist_feeds ORDER BY category ASC, name ASC
 	`)
@@ -1251,7 +1284,8 @@ func (s *Store) ListFeedStatuses(ctx context.Context) ([]FeedStatus, error) {
 
 func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 	var val string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
+	q := fmt.Sprintf(`SELECT value FROM settings WHERE %s = ?`, quoteIdent(s.dialect, "key"))
+	err := s.queryRow(ctx, q, key).Scan(&val)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -1259,15 +1293,23 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 }
 
 func (s *Store) SetSetting(ctx context.Context, key, val string) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO settings (key, value) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, key, val)
+	kCol := quoteIdent(s.dialect, "key")
+	if s.dialect == DialectMySQL {
+		_, err := s.exec(ctx, fmt.Sprintf(`
+			INSERT INTO settings (%s, value) VALUES (?, ?)
+			ON DUPLICATE KEY UPDATE value = VALUES(value)
+		`, kCol), key, val)
+		return err
+	}
+	_, err := s.exec(ctx, fmt.Sprintf(`
+		INSERT INTO settings (%s, value) VALUES (?, ?)
+		ON CONFLICT(%s) DO UPDATE SET value = excluded.value
+	`, kCol, kCol), key, val)
 	return err
 }
 
 // UpsertDevicePeer registers an endpoint agent's WireGuard public key and allocates
-// a deterministic tunnel IP in 10.100.x.y if not already assigned.
+// a unique tunnel IP in 10.100.x.y safely across concurrent multi-server enrollments.
 func (s *Store) UpsertDevicePeer(ctx context.Context, p DevicePeer) (DevicePeer, error) {
 	p.PublicKey = strings.TrimSpace(p.PublicKey)
 	if p.PublicKey == "" {
@@ -1276,12 +1318,12 @@ func (s *Store) UpsertDevicePeer(ctx context.Context, p DevicePeer) (DevicePeer,
 	now := time.Now().UTC()
 
 	var existing DevicePeer
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT id, student_id, student_email, device_name, public_key, tunnel_ip, os, agent_version, last_seen, created_at
 		FROM device_peers WHERE public_key = ?
 	`, p.PublicKey).Scan(&existing.ID, &existing.StudentID, &existing.StudentEmail, &existing.DeviceName, &existing.PublicKey, &existing.TunnelIP, &existing.OS, &existing.AgentVersion, &existing.LastSeen, &existing.CreatedAt)
 	if err == nil {
-		_, err = s.db.ExecContext(ctx, `
+		_, err = s.exec(ctx, `
 			UPDATE device_peers SET student_id = ?, student_email = ?, device_name = ?, os = ?, agent_version = ?, last_seen = ?
 			WHERE id = ?
 		`, p.StudentID, p.StudentEmail, p.DeviceName, p.OS, p.AgentVersion, now, existing.ID)
@@ -1294,30 +1336,38 @@ func (s *Store) UpsertDevicePeer(ctx context.Context, p DevicePeer) (DevicePeer,
 		return existing, err
 	}
 
-	if p.TunnelIP == "" {
-		var count int
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_peers`).Scan(&count)
-		hostNum := count + 10
-		octet3 := (hostNum / 250) % 250
-		octet4 := (hostNum % 250) + 2
-		p.TunnelIP = fmt.Sprintf("10.100.%d.%d", octet3, octet4)
-	}
+	explicitIP := p.TunnelIP != ""
+	var lastErr error
+	for attempt := 0; attempt < 16; attempt++ {
+		if !explicitIP {
+			var count int
+			_ = s.queryRow(ctx, `SELECT COUNT(*) FROM device_peers`).Scan(&count)
+			hostNum := count + 10 + attempt
+			octet3 := (hostNum / 250) % 250
+			octet4 := (hostNum % 250) + 2
+			p.TunnelIP = fmt.Sprintf("10.100.%d.%d", octet3, octet4)
+		}
 
-	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO device_peers (student_id, student_email, device_name, public_key, tunnel_ip, os, agent_version, last_seen, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, p.StudentID, p.StudentEmail, p.DeviceName, p.PublicKey, p.TunnelIP, p.OS, p.AgentVersion, now, now)
-	if err != nil {
-		return p, err
+		id, ierr := s.insertReturningID(ctx, `
+			INSERT INTO device_peers (student_id, student_email, device_name, public_key, tunnel_ip, os, agent_version, last_seen, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, p.StudentID, p.StudentEmail, p.DeviceName, p.PublicKey, p.TunnelIP, p.OS, p.AgentVersion, now, now)
+		if ierr == nil {
+			p.ID = id
+			p.LastSeen = now
+			p.CreatedAt = now
+			return p, nil
+		}
+		lastErr = ierr
+		if explicitIP {
+			break
+		}
 	}
-	p.ID, _ = res.LastInsertId()
-	p.LastSeen = now
-	p.CreatedAt = now
-	return p, nil
+	return p, lastErr
 }
 
 func (s *Store) TouchDevicePeer(ctx context.Context, publicKey, osName, agentVersion string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE device_peers SET last_seen = ?, os = CASE WHEN ? != '' THEN ? ELSE os END,
 		agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END
 		WHERE public_key = ?
@@ -1333,12 +1383,12 @@ func (s *Store) ListDevicePeersScoped(ctx context.Context, viewer User) ([]Devic
 	var rows *sql.Rows
 	var err error
 	if viewer.Role == RoleAdmin {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.query(ctx, `
 			SELECT id, student_id, student_email, device_name, public_key, tunnel_ip, os, agent_version, last_seen, created_at
 			FROM device_peers ORDER BY last_seen DESC
 		`)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.query(ctx, `
 			SELECT d.id, d.student_id, d.student_email, d.device_name, d.public_key, d.tunnel_ip, d.os, d.agent_version, d.last_seen, d.created_at
 			FROM device_peers d
 			WHERE d.student_id IN (
@@ -1371,7 +1421,7 @@ func (s *Store) GetStats(ctx context.Context) (Stats, error) {
 func (s *Store) GetStatsScoped(ctx context.Context, viewer User) (Stats, error) {
 	var st Stats
 	if viewer.Role == RoleAdmin {
-		_ = s.db.QueryRowContext(ctx, `
+		_ = s.queryRow(ctx, `
 			SELECT
 				COUNT(*),
 				COALESCE(SUM(CASE WHEN action = 'allow' THEN 1 ELSE 0 END), 0),
@@ -1383,11 +1433,11 @@ func (s *Store) GetStatsScoped(ctx context.Context, viewer User) (Stats, error) 
 				COALESCE(SUM(CASE WHEN source = 'cache' THEN 1 ELSE 0 END), 0)
 			FROM audit_logs
 		`).Scan(&st.TotalRequests, &st.AllowedTotal, &st.BlockedTotal, &st.BlockedBlacklist, &st.AllowedWhitelist, &st.AIAllowed, &st.AIBlocked, &st.CacheHits)
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_requests WHERE status = 'pending'`).Scan(&st.PendingReviews)
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM classrooms`).Scan(&st.ClassroomCount)
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM students`).Scan(&st.StudentCount)
+		_ = s.queryRow(ctx, `SELECT COUNT(*) FROM review_requests WHERE status = 'pending'`).Scan(&st.PendingReviews)
+		_ = s.queryRow(ctx, `SELECT COUNT(*) FROM classrooms`).Scan(&st.ClassroomCount)
+		_ = s.queryRow(ctx, `SELECT COUNT(*) FROM students`).Scan(&st.StudentCount)
 	} else {
-		_ = s.db.QueryRowContext(ctx, `
+		_ = s.queryRow(ctx, `
 			SELECT
 				COUNT(*),
 				COALESCE(SUM(CASE WHEN action = 'allow' THEN 1 ELSE 0 END), 0),
@@ -1404,7 +1454,7 @@ func (s *Store) GetStatsScoped(ctx context.Context, viewer User) (Stats, error) 
 				WHERE ct.user_id = ?
 			)
 		`, viewer.ID).Scan(&st.TotalRequests, &st.AllowedTotal, &st.BlockedTotal, &st.BlockedBlacklist, &st.AllowedWhitelist, &st.AIAllowed, &st.AIBlocked, &st.CacheHits)
-		_ = s.db.QueryRowContext(ctx, `
+		_ = s.queryRow(ctx, `
 			SELECT COUNT(*) FROM review_requests
 			WHERE status = 'pending' AND student_id IN (
 				SELECT cs.student_id FROM classroom_students cs
@@ -1412,17 +1462,17 @@ func (s *Store) GetStatsScoped(ctx context.Context, viewer User) (Stats, error) 
 				WHERE ct.user_id = ?
 			)
 		`, viewer.ID).Scan(&st.PendingReviews)
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM classroom_teachers WHERE user_id = ?`, viewer.ID).Scan(&st.ClassroomCount)
-		_ = s.db.QueryRowContext(ctx, `
+		_ = s.queryRow(ctx, `SELECT COUNT(*) FROM classroom_teachers WHERE user_id = ?`, viewer.ID).Scan(&st.ClassroomCount)
+		_ = s.queryRow(ctx, `
 			SELECT COUNT(DISTINCT cs.student_id) FROM classroom_students cs
 			JOIN classroom_teachers ct ON ct.classroom_id = cs.classroom_id
 			WHERE ct.user_id = ?
 		`, viewer.ID).Scan(&st.StudentCount)
 	}
 
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rules WHERE list_type = 'whitelist'`).Scan(&st.WhitelistRules)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rules WHERE list_type = 'blacklist'`).Scan(&st.BlacklistRules)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rules WHERE list_type = 'bypass'`).Scan(&st.BypassRules)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM verdicts WHERE expires_at > ?`, time.Now().UTC()).Scan(&st.CachedVerdicts)
+	_ = s.queryRow(ctx, `SELECT COUNT(*) FROM rules WHERE list_type = 'whitelist'`).Scan(&st.WhitelistRules)
+	_ = s.queryRow(ctx, `SELECT COUNT(*) FROM rules WHERE list_type = 'blacklist'`).Scan(&st.BlacklistRules)
+	_ = s.queryRow(ctx, `SELECT COUNT(*) FROM rules WHERE list_type = 'bypass'`).Scan(&st.BypassRules)
+	_ = s.queryRow(ctx, `SELECT COUNT(*) FROM verdicts WHERE expires_at > ?`, time.Now().UTC()).Scan(&st.CachedVerdicts)
 	return st, nil
 }
