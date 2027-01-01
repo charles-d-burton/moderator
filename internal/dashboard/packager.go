@@ -188,6 +188,19 @@ const linuxBundleInstaller = `#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${EUID}" -ne 0 ]]; then echo "Run as root (sudo ./install.sh)" >&2; exit 1; fi
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Install required system tools (iproute2, ca-certificates, certutil/NSS, xdg-utils) if missing.
+if command -v apt-get >/dev/null 2>&1; then
+  MISSING=()
+  command -v ip >/dev/null 2>&1 || MISSING+=(iproute2)
+  command -v update-ca-certificates >/dev/null 2>&1 || MISSING+=(ca-certificates)
+  command -v certutil >/dev/null 2>&1 || MISSING+=(libnss3-tools)
+  command -v xdg-open >/dev/null 2>&1 || MISSING+=(xdg-utils)
+  if [[ "${#MISSING[@]}" -gt 0 ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${MISSING[@]}" || true
+  fi
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y -q iproute ca-certificates nss-tools xdg-utils || true
+fi
 install -d -m 0755 /usr/local/bin /etc/moderator-agent /etc/xdg/autostart /usr/local/share/ca-certificates
 [[ -f "${DIR}/moderator-agentd" ]] && install -m 0755 "${DIR}/moderator-agentd" /usr/local/bin/moderator-agentd
 [[ -f "${DIR}/moderator-tray" ]] && install -m 0755 "${DIR}/moderator-tray" /usr/local/bin/moderator-tray

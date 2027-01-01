@@ -134,6 +134,8 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: amd64
+Depends: iproute2, ca-certificates, libnss3-tools, systemd, xdg-utils
+Recommends: systemd-resolved
 Maintainer: School District IT <it@school.local>
 Description: Moderator School Web Filter Agent (pre-configured for ${email})
  Installs and auto-starts the Moderator virtual TUN daemon and desktop status
