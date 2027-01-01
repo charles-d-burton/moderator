@@ -49,4 +49,24 @@ func TestDNSFilterBlocksBlacklistedDomain(t *testing.T) {
 	if w.reply.Rcode != dns.RcodeNameError {
 		t.Fatalf("expected NXDOMAIN (%d), got %d", dns.RcodeNameError, w.reply.Rcode)
 	}
+
+	// Verify IPv6 AAAA query is also blocked (and sinkholed to :: when SinkholeIP is set).
+	req6 := new(dns.Msg)
+	req6.SetQuestion("sub.ads.badtracker.example.", dns.TypeAAAA)
+	w6 := &fakeDNSWriter{}
+	srv.HandleDNS(w6, req6)
+	if w6.reply == nil || w6.reply.Rcode != dns.RcodeNameError {
+		t.Fatalf("expected NXDOMAIN for IPv6 AAAA query, got %+v", w6.reply)
+	}
+
+	sinkSrv := NewServer(config.DNSConfig{Enabled: true, SinkholeIP: "0.0.0.0"}, config.EBPFConfig{}, lists, st, nil, nil)
+	wSink := &fakeDNSWriter{}
+	sinkSrv.HandleDNS(wSink, req6)
+	if wSink.reply == nil || len(wSink.reply.Answer) != 1 {
+		t.Fatalf("expected IPv6 AAAA sinkhole answer, got %+v", wSink.reply)
+	}
+	aaaa, ok := wSink.reply.Answer[0].(*dns.AAAA)
+	if !ok || !aaaa.AAAA.Equal(net.IPv6zero) {
+		t.Fatalf("expected AAAA :: sinkhole, got %+v", wSink.reply.Answer[0])
+	}
 }

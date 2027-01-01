@@ -154,3 +154,13 @@ func TestEndToEndQUICHTTP3MITMPageLevelAllowance(t *testing.T) {
 		t.Fatalf("expected QUIC handshake to fail for blacklisted domain")
 	}
 }
+
+func TestBuildIPv6PktInfoOOB(t *testing.T) {
+	ip := net.ParseIP("2606:4700:4700::1111").To16()
+	var raw [16]byte
+	copy(raw[:], ip)
+	oob := buildIPv6PktInfoOOB(raw)
+	if len(oob) < 20 {
+		t.Fatalf("expected valid IPV6_PKTINFO control message, got %d bytes", len(oob))
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -67,9 +68,7 @@ func (s *Service) ReloadRegistry(ctx context.Context) error {
 	for _, st := range students {
 		id := StudentIdentity{ID: st.ID, Email: st.Email, Name: st.FullName}
 		s.byEmail.Store(strings.ToLower(st.Email), id)
-		if st.DeviceIP != "" {
-			s.byIP.Store(strings.TrimSpace(st.DeviceIP), id)
-		}
+		s.storeDeviceIPs(st.DeviceIP, id)
 	}
 	return nil
 }
@@ -87,10 +86,49 @@ func (s *Service) BindDeviceIP(ctx context.Context, email, fullName, gradeLevel,
 	}
 	id := StudentIdentity{ID: st.ID, Email: st.Email, Name: st.FullName}
 	s.byEmail.Store(strings.ToLower(st.Email), id)
-	if st.DeviceIP != "" {
-		s.byIP.Store(st.DeviceIP, id)
-	}
+	s.storeDeviceIPs(st.DeviceIP, id)
 	return st, nil
+}
+
+// BindAliasIP associates an additional IP (such as a student's dual-stack IPv6 tunnel IP)
+// with an already-bound student identity in the lock-free lookup map.
+func (s *Service) BindAliasIP(ip string, id StudentIdentity) {
+	if norm := normalizeIPKey(ip); norm != "" {
+		s.byIP.Store(norm, id)
+	}
+}
+
+func (s *Service) storeDeviceIPs(rawIP string, id StudentIdentity) {
+	norm := normalizeIPKey(rawIP)
+	if norm == "" {
+		return
+	}
+	s.byIP.Store(norm, id)
+	// Also map deterministic WireGuard dual-stack IPv6 peer address (10.100.x.y -> fd00:100::x:y).
+	if v6 := DerivedTunnelIPv6(norm); v6 != "" {
+		s.byIP.Store(v6, id)
+	}
+}
+
+// DerivedTunnelIPv6 maps an allocated 10.100.x.y student tunnel IPv4 address to
+// its deterministic ULA IPv6 counterpart fd00:100::x:y.
+func DerivedTunnelIPv6(ipv4 string) string {
+	ip := net.ParseIP(strings.TrimSpace(ipv4)).To4()
+	if ip == nil || ip[0] != 10 || ip[1] != 100 {
+		return ""
+	}
+	return fmt.Sprintf("fd00:100::%d:%d", ip[2], ip[3])
+}
+
+func normalizeIPKey(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if ip := net.ParseIP(raw); ip != nil {
+		return ip.String()
+	}
+	return raw
 }
 
 // ResolveStudent resolves a student from X-Moderator-Student header or lock-free device IP map.
@@ -104,7 +142,7 @@ func (s *Service) ResolveStudent(clientIP string, r *http.Request) (int64, strin
 			return 0, hdr
 		}
 	}
-	if ip := strings.TrimSpace(clientIP); ip != "" {
+	if ip := normalizeIPKey(clientIP); ip != "" {
 		if raw, ok := s.byIP.Load(ip); ok {
 			id := raw.(StudentIdentity)
 			return id.ID, id.Email

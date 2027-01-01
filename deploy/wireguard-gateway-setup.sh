@@ -13,6 +13,7 @@ umask 077
 WG_IFACE="${WG_IFACE:-wg0}"
 WG_PORT="${WG_PORT:-51820}"
 WG_ADDR="${WG_ADDR:-10.100.0.1/16}"
+WG_ADDR6="${WG_ADDR6:-fd00:100::1/64}"
 WAN_IFACE="${WAN_IFACE:-$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')}"
 KEY_DIR="/etc/wireguard"
 KEY_FILE="${KEY_DIR}/moderator-${WG_IFACE}.key"
@@ -41,6 +42,7 @@ PUBKEY="$(wg pubkey < "${KEY_FILE}")"
 ip link del "${WG_IFACE}" 2>/dev/null || true
 ip link add dev "${WG_IFACE}" type wireguard
 ip address replace "${WG_ADDR}" dev "${WG_IFACE}"
+ip -6 address replace "${WG_ADDR6}" dev "${WG_IFACE}" 2>/dev/null || true
 # Use /etc/wireguard/*.key (allowed by AppArmor/SELinux) and setconf via pipe as fallback.
 if ! wg set "${WG_IFACE}" listen-port "${WG_PORT}" private-key "${KEY_FILE}" 2>/dev/null; then
   PRIVKEY="$(cat "${KEY_FILE}")"
@@ -48,7 +50,7 @@ if ! wg set "${WG_IFACE}" listen-port "${WG_PORT}" private-key "${KEY_FILE}" 2>/
 fi
 ip link set up dev "${WG_IFACE}"
 
-echo "WireGuard gateway ${WG_IFACE} is up on UDP :${WG_PORT} (${WG_ADDR})"
+echo "WireGuard gateway ${WG_IFACE} is up on UDP :${WG_PORT} (IPv4 ${WG_ADDR}, IPv6 ${WG_ADDR6})"
 echo "Gateway Public Key: ${PUBKEY}"
 echo ""
 echo "Next steps:"

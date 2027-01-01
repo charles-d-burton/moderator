@@ -27,9 +27,11 @@ type Server struct {
 	ebpfCtrl *ebpfctrl.Controller
 	logger   *slog.Logger
 
-	udpServer *dns.Server
-	tcpServer *dns.Server
-	client    *dns.Client
+	udpServer  *dns.Server
+	tcpServer  *dns.Server
+	udpServer6 *dns.Server
+	tcpServer6 *dns.Server
+	client     *dns.Client
 }
 
 func NewServer(
@@ -78,6 +80,22 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}()
 
+	// If ListenAddr is bound specifically to the IPv4 WireGuard gateway IP (10.100.0.1:<port>),
+	// best-effort also bind its companion IPv6 ULA gateway address ([fd00:100::1]:<port>)
+	// so dual-stack WireGuard clients can query DNS over both IPv4 and IPv6.
+	if host, port, err := net.SplitHostPort(s.cfg.ListenAddr); err == nil && host == "10.100.0.1" {
+		addr6 := net.JoinHostPort("fd00:100::1", port)
+		if pc, lerr := net.ListenPacket("udp6", addr6); lerr == nil {
+			s.udpServer6 = &dns.Server{PacketConn: pc, Handler: mux}
+			go func() { _ = s.udpServer6.ActivateAndServe() }()
+			if ln, terr := net.Listen("tcp6", addr6); terr == nil {
+				s.tcpServer6 = &dns.Server{Listener: ln, Handler: mux}
+				go func() { _ = s.tcpServer6.ActivateAndServe() }()
+			}
+			s.logger.Info("DNS filter dual-stack IPv6 listener active", "addr", addr6)
+		}
+	}
+
 	s.logger.Info("DNS filter listening", "addr", s.cfg.ListenAddr, "upstreams", s.cfg.Upstreams)
 
 	go func() {
@@ -100,6 +118,12 @@ func (s *Server) Close() error {
 	}
 	if s.tcpServer != nil {
 		errs = append(errs, s.tcpServer.Shutdown())
+	}
+	if s.udpServer6 != nil {
+		errs = append(errs, s.udpServer6.Shutdown())
+	}
+	if s.tcpServer6 != nil {
+		errs = append(errs, s.tcpServer6.Shutdown())
 	}
 	return errors.Join(errs...)
 }
@@ -181,8 +205,9 @@ func (s *Server) buildBlockedReply(r *dns.Msg, q dns.Question) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetReply(r)
 	m.Authoritative = true
-	if s.cfg.SinkholeIP != "" && q.Qtype == dns.TypeA {
-		if ip := net.ParseIP(s.cfg.SinkholeIP).To4(); ip != nil {
+	if s.cfg.SinkholeIP != "" {
+		parsed := net.ParseIP(s.cfg.SinkholeIP)
+		if q.Qtype == dns.TypeA && parsed != nil && parsed.To4() != nil {
 			m.Answer = append(m.Answer, &dns.A{
 				Hdr: dns.RR_Header{
 					Name:   q.Name,
@@ -190,7 +215,23 @@ func (s *Server) buildBlockedReply(r *dns.Msg, q dns.Question) *dns.Msg {
 					Class:  dns.ClassINET,
 					Ttl:    60,
 				},
-				A: ip,
+				A: parsed.To4(),
+			})
+			return m
+		}
+		if q.Qtype == dns.TypeAAAA && parsed != nil {
+			v6 := parsed.To16()
+			if parsed.To4() != nil {
+				v6 = net.IPv6zero // Sinkhole AAAA to :: when IPv4 sinkhole is configured
+			}
+			m.Answer = append(m.Answer, &dns.AAAA{
+				Hdr: dns.RR_Header{
+					Name:   q.Name,
+					Rrtype: dns.TypeAAAA,
+					Class:  dns.ClassINET,
+					Ttl:    60,
+				},
+				AAAA: v6,
 			})
 			return m
 		}
@@ -205,12 +246,23 @@ func (s *Server) pushBypassIPs(resp *dns.Msg) {
 		maxTTL = 5 * time.Minute
 	}
 	for _, rr := range resp.Answer {
-		if a, ok := rr.(*dns.A); ok && a.A != nil {
-			ttl := time.Duration(a.Hdr.Ttl) * time.Second
-			if ttl <= 0 || ttl > maxTTL {
-				ttl = maxTTL
+		switch rec := rr.(type) {
+		case *dns.A:
+			if rec.A != nil {
+				ttl := time.Duration(rec.Hdr.Ttl) * time.Second
+				if ttl <= 0 || ttl > maxTTL {
+					ttl = maxTTL
+				}
+				_ = s.ebpfCtrl.AddBypassIP(rec.A, ttl)
 			}
-			_ = s.ebpfCtrl.AddBypassIP(a.A, ttl)
+		case *dns.AAAA:
+			if rec.AAAA != nil {
+				ttl := time.Duration(rec.Hdr.Ttl) * time.Second
+				if ttl <= 0 || ttl > maxTTL {
+					ttl = maxTTL
+				}
+				_ = s.ebpfCtrl.AddBypassIP(rec.AAAA, ttl)
+			}
 		}
 	}
 }
@@ -220,8 +272,15 @@ func (s *Server) pushBlockedIPs(resp *dns.Msg) {
 		return
 	}
 	for _, rr := range resp.Answer {
-		if a, ok := rr.(*dns.A); ok && a.A != nil {
-			_ = s.ebpfCtrl.AddBlockedIP(a.A, 10*time.Minute)
+		switch rec := rr.(type) {
+		case *dns.A:
+			if rec.A != nil {
+				_ = s.ebpfCtrl.AddBlockedIP(rec.A, 10*time.Minute)
+			}
+		case *dns.AAAA:
+			if rec.AAAA != nil {
+				_ = s.ebpfCtrl.AddBlockedIP(rec.AAAA, 10*time.Minute)
+			}
 		}
 	}
 }

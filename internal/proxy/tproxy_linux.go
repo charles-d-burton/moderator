@@ -13,14 +13,21 @@ import (
 	"github.com/charles-d-burton/moderator/internal/policy"
 )
 
-const ipTransparent = 19 // Linux IP_TRANSPARENT socket option
+const (
+	ipTransparent   = 19 // Linux SOL_IP IP_TRANSPARENT
+	ipv6Transparent = 75 // Linux SOL_IPV6 IPV6_TRANSPARENT
+)
 
 func listenTransparent(ctx context.Context, addr string) (net.Listener, error) {
 	lc := net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {
 			var sockErr error
 			err := c.Control(func(fd uintptr) {
-				sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1)
+				v4Err := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1)
+				v6Err := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6Transparent, 1)
+				if v4Err != nil && v6Err != nil {
+					sockErr = v4Err
+				}
 			})
 			if err != nil {
 				return err
@@ -28,7 +35,8 @@ func listenTransparent(ctx context.Context, addr string) (net.Listener, error) {
 			return sockErr
 		},
 	}
-	return lc.Listen(ctx, "tcp4", addr)
+	// Listen on dual-stack "tcp" (IPv4 + IPv6) so both IPv4 and IPv6 TPROXY flows work.
+	return lc.Listen(ctx, "tcp", addr)
 }
 
 // startTransparentHTTP accepts Linux TPROXY connections redirected from port 80

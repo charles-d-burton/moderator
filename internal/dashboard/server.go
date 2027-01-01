@@ -745,10 +745,16 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Best-effort live WireGuard peer registration on the Linux gateway when `wg` is present.
+	tunnelIP6 := classroom.DerivedTunnelIPv6(peer.TunnelIP)
+
+	// Best-effort live dual-stack WireGuard peer registration on the Linux gateway when `wg` is present.
 	if s.agentCfg.WGInterface != "" {
 		if wgBin, err := exec.LookPath("wg"); err == nil {
-			_ = exec.Command(wgBin, "set", s.agentCfg.WGInterface, "peer", peer.PublicKey, "allowed-ips", peer.TunnelIP+"/32").Run()
+			allowedIPs := peer.TunnelIP + "/32"
+			if tunnelIP6 != "" {
+				allowedIPs += "," + tunnelIP6 + "/128"
+			}
+			_ = exec.Command(wgBin, "set", s.agentCfg.WGInterface, "peer", peer.PublicKey, "allowed-ips", allowedIPs).Run()
 		}
 	}
 
@@ -756,14 +762,23 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 	if dnsIP == "" {
 		dnsIP = "10.100.0.1"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	dnsIP6 := s.agentCfg.GatewayTunnelIPv6
+	if dnsIP6 == "" {
+		dnsIP6 = "fd00:100::1"
+	}
+	resp := map[string]any{
 		"tunnel_ip":          peer.TunnelIP + "/32",
 		"dns_server":         dnsIP,
+		"dns_server6":        dnsIP6,
 		"gateway_public_key": s.agentCfg.GatewayPublicKey,
 		"gateway_endpoint":   s.agentCfg.GatewayEndpoint,
 		"portal_url":         s.authMgr.Config().PublicBaseURL,
 		"ca_cert_pem":        string(s.authority.CertPEM()),
-	})
+	}
+	if tunnelIP6 != "" {
+		resp["tunnel_ip6"] = tunnelIP6 + "/128"
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {

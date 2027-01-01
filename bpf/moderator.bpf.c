@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
-// Moderator eBPF fast-path:
-//   1. XDP ingress: immediately drops packets destined for blacklisted IPs.
+// Moderator dual-stack (IPv4 + IPv6) eBPF fast-path:
+//   1. XDP ingress: immediately drops packets destined for blacklisted IPv4/IPv6 IPs.
 //   2. TC ingress:
-//      - Drops blacklisted IPs
-//      - Passes whitelisted TLS-bypass & local gateway IPs untouched
+//      - Drops blacklisted IPv4/IPv6 IPs
+//      - Passes whitelisted TLS-bypass & local gateway IPv4/IPv6 IPs untouched
 //      - Handles UDP/443 QUIC according to quic_mode:
 //          0 = passthrough, 1 = block (drop -> TCP TLS 1.3 fallback),
-//          2 = inspect (mark with fwmark -> Go UDP TPROXY HTTP/3 MITM!)
+//          2 = inspect (mark with fwmark -> Go dual-stack UDP TPROXY HTTP/3 MITM!)
 //      - Marks uncategorized TCP HTTP (80) & HTTPS (443) flows with fwmark
-//        so Linux policy routing delivers them to the Go TPROXY socket.
+//        so Linux policy routing delivers them to the Go dual-stack TPROXY socket.
 //      - Emits ring-buffer telemetry events to the Go control plane.
 
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
 #include <linux/in.h>
@@ -52,6 +53,10 @@ struct moderator_config {
 	__u32 is_l3;
 };
 
+struct ipv6_key {
+	__u8 addr[16];
+};
+
 struct flow_event {
 	__u32 src_ip;
 	__u32 dst_ip;
@@ -72,9 +77,23 @@ struct {
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 65536);
+	__type(key, struct ipv6_key);
+	__type(value, __u64);
+} blocked_ips6 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
 	__type(key, __u32);
 	__type(value, __u64);
 } bypass_ips SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 32768);
+	__type(key, struct ipv6_key);
+	__type(value, __u64);
+} bypass_ips6 SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -104,6 +123,20 @@ static __always_inline void inc_stat(__u32 idx) {
 
 static __always_inline int is_ip_active(void *map, __u32 ip_be) {
 	__u64 *expiry = bpf_map_lookup_elem(map, &ip_be);
+	if (!expiry) {
+		return 0;
+	}
+	if (*expiry == 0) {
+		return 1;
+	}
+	__u64 now = bpf_ktime_get_ns();
+	return now < *expiry;
+}
+
+static __always_inline int is_ipv6_active(void *map, const struct in6_addr *addr) {
+	struct ipv6_key key;
+	__builtin_memcpy(&key.addr, addr, 16);
+	__u64 *expiry = bpf_map_lookup_elem(map, &key);
 	if (!expiry) {
 		return 0;
 	}
@@ -144,104 +177,84 @@ int xdp_moderator_filter(struct xdp_md *ctx) {
 	__u32 zero = 0;
 	struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
 
-	struct iphdr *ip = NULL;
+	void *l3 = data;
+	__u8 ip_ver = 0;
+
 	if (cfg && cfg->is_l3) {
-		ip = data;
-		if ((void *)(ip + 1) > data_end) {
+		if (data + 1 > data_end) {
 			return XDP_PASS;
 		}
-		if (ip->version != 4) {
-			return XDP_PASS;
-		}
+		ip_ver = (*(__u8 *)data) >> 4;
 	} else {
 		struct ethhdr *eth = data;
 		if ((void *)(eth + 1) > data_end) {
 			return XDP_PASS;
 		}
-		if (eth->h_proto != bpf_htons(ETH_P_IP)) {
+		if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+			ip_ver = 4;
+		} else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
+			ip_ver = 6;
+		} else {
 			return XDP_PASS;
 		}
-		ip = (void *)(eth + 1);
+		l3 = (void *)(eth + 1);
+	}
+
+	if (ip_ver == 4) {
+		struct iphdr *ip = l3;
 		if ((void *)(ip + 1) > data_end) {
 			return XDP_PASS;
 		}
+		inc_stat(STAT_XDP_TOTAL);
+		if (is_ip_active(&blocked_ips, ip->daddr)) {
+			inc_stat(STAT_XDP_DROPPED);
+			if (cfg && cfg->emit_events) {
+				emit_flow_event(ip->saddr, ip->daddr, 0, 0, ip->protocol, EVENT_XDP_DROP);
+			}
+			return XDP_DROP;
+		}
+		return XDP_PASS;
 	}
 
-	inc_stat(STAT_XDP_TOTAL);
-
-	if (is_ip_active(&blocked_ips, ip->daddr)) {
-		inc_stat(STAT_XDP_DROPPED);
-		if (cfg && cfg->emit_events) {
-			emit_flow_event(ip->saddr, ip->daddr, 0, 0, ip->protocol, EVENT_XDP_DROP);
+	if (ip_ver == 6) {
+		struct ipv6hdr *ip6 = l3;
+		if ((void *)(ip6 + 1) > data_end) {
+			return XDP_PASS;
 		}
-		return XDP_DROP;
+		inc_stat(STAT_XDP_TOTAL);
+		if (is_ipv6_active(&blocked_ips6, &ip6->daddr)) {
+			inc_stat(STAT_XDP_DROPPED);
+			return XDP_DROP;
+		}
+		return XDP_PASS;
 	}
 
 	return XDP_PASS;
 }
 
-SEC("tc")
-int tc_moderator_redirect(struct __sk_buff *skb) {
-	void *data = (void *)(long)skb->data;
-	void *data_end = (void *)(long)skb->data_end;
-
-	__u32 zero = 0;
-	struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
-
-	struct iphdr *ip = NULL;
-	if (cfg && cfg->is_l3) {
-		ip = data;
-		if ((void *)(ip + 1) > data_end) {
-			return TC_ACT_OK;
-		}
-		if (ip->version != 4) {
-			return TC_ACT_OK;
-		}
-	} else {
-		struct ethhdr *eth = data;
-		if ((void *)(eth + 1) > data_end) {
-			return TC_ACT_OK;
-		}
-		if (eth->h_proto != bpf_htons(ETH_P_IP)) {
-			return TC_ACT_OK;
-		}
-		ip = (void *)(eth + 1);
-		if ((void *)(ip + 1) > data_end) {
-			return TC_ACT_OK;
-		}
-	}
-
-	inc_stat(STAT_TC_TOTAL);
-
-	// 1. Blacklist fast-drop at TC layer
-	if (is_ip_active(&blocked_ips, ip->daddr)) {
-		inc_stat(STAT_TC_DROPPED);
-		if (cfg && cfg->emit_events) {
-			emit_flow_event(ip->saddr, ip->daddr, 0, 0, ip->protocol, EVENT_TC_DROP);
-		}
-		return TC_ACT_SHOT;
-	}
-
-	__u32 ip_hdr_len = (__u32)ip->ihl * 4;
-	if (ip_hdr_len < sizeof(struct iphdr) || ip_hdr_len > 60) {
-		return TC_ACT_OK;
-	}
-	if ((void *)ip + ip_hdr_len > data_end) {
-		return TC_ACT_OK;
-	}
-
+static __always_inline int handle_tc_l4(
+	struct __sk_buff *skb,
+	struct moderator_config *cfg,
+	void *l4,
+	void *data_end,
+	__u8 proto,
+	int bypassed,
+	__u32 src_ip4,
+	__u32 dst_ip4,
+	int emit_v4_event
+) {
 	__u16 https_port = cfg && cfg->https_port ? cfg->https_port : 443;
 
-	// 2. UDP/443 QUIC / HTTP/3 handling (passthrough, block, or native TPROXY inspect)
-	if (ip->protocol == IPPROTO_UDP && cfg && cfg->quic_mode != QUIC_MODE_PASSTHROUGH) {
-		struct udphdr *udp = (void *)ip + ip_hdr_len;
+	// UDP/443 QUIC / HTTP/3 handling (passthrough, block, or native TPROXY inspect)
+	if (proto == IPPROTO_UDP && cfg && cfg->quic_mode != QUIC_MODE_PASSTHROUGH) {
+		struct udphdr *udp = l4;
 		if ((void *)(udp + 1) > data_end) {
 			return TC_ACT_OK;
 		}
 		if (bpf_ntohs(udp->dest) != https_port) {
 			return TC_ACT_OK;
 		}
-		if (is_ip_active(&bypass_ips, ip->daddr)) {
+		if (bypassed) {
 			inc_stat(STAT_TC_BYPASSED);
 			return TC_ACT_OK;
 		}
@@ -257,11 +270,11 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 		return TC_ACT_OK;
 	}
 
-	if (ip->protocol != IPPROTO_TCP) {
+	if (proto != IPPROTO_TCP) {
 		return TC_ACT_OK;
 	}
 
-	struct tcphdr *tcp = (void *)ip + ip_hdr_len;
+	struct tcphdr *tcp = l4;
 	if ((void *)(tcp + 1) > data_end) {
 		return TC_ACT_OK;
 	}
@@ -273,22 +286,101 @@ int tc_moderator_redirect(struct __sk_buff *skb) {
 		return TC_ACT_OK;
 	}
 
-	// 3. Whitelisted / TLS-bypass / local gateway IPs skip proxy mark
-	if (is_ip_active(&bypass_ips, ip->daddr)) {
+	// Whitelisted / TLS-bypass / local gateway IPs skip proxy mark
+	if (bypassed) {
 		inc_stat(STAT_TC_BYPASSED);
-		if (cfg && cfg->emit_events && tcp->syn && !tcp->ack) {
-			emit_flow_event(ip->saddr, ip->daddr, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_BYPASS);
+		if (emit_v4_event && cfg && cfg->emit_events && tcp->syn && !tcp->ack) {
+			emit_flow_event(src_ip4, dst_ip4, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_BYPASS);
 		}
 		return TC_ACT_OK;
 	}
 
-	// 4. Mark uncategorized HTTP/HTTPS traffic for Linux TPROXY delivery to Go proxy
+	// Mark uncategorized HTTP/HTTPS traffic for Linux TPROXY delivery to Go proxy
 	if (cfg && cfg->enable_redirect && cfg->proxy_mark != 0) {
 		skb->mark = cfg->proxy_mark;
 		inc_stat(STAT_TC_REDIRECTED);
-		if (cfg->emit_events && tcp->syn && !tcp->ack) {
-			emit_flow_event(ip->saddr, ip->daddr, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_REDIRECT);
+		if (emit_v4_event && cfg->emit_events && tcp->syn && !tcp->ack) {
+			emit_flow_event(src_ip4, dst_ip4, bpf_ntohs(tcp->source), dport, IPPROTO_TCP, EVENT_TC_REDIRECT);
 		}
+	}
+
+	return TC_ACT_OK;
+}
+
+SEC("tc")
+int tc_moderator_redirect(struct __sk_buff *skb) {
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	__u32 zero = 0;
+	struct moderator_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
+
+	void *l3 = data;
+	__u8 ip_ver = 0;
+
+	if (cfg && cfg->is_l3) {
+		if (data + 1 > data_end) {
+			return TC_ACT_OK;
+		}
+		ip_ver = (*(__u8 *)data) >> 4;
+	} else {
+		struct ethhdr *eth = data;
+		if ((void *)(eth + 1) > data_end) {
+			return TC_ACT_OK;
+		}
+		if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+			ip_ver = 4;
+		} else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
+			ip_ver = 6;
+		} else {
+			return TC_ACT_OK;
+		}
+		l3 = (void *)(eth + 1);
+	}
+
+	if (ip_ver == 4) {
+		struct iphdr *ip = l3;
+		if ((void *)(ip + 1) > data_end) {
+			return TC_ACT_OK;
+		}
+		inc_stat(STAT_TC_TOTAL);
+
+		if (is_ip_active(&blocked_ips, ip->daddr)) {
+			inc_stat(STAT_TC_DROPPED);
+			if (cfg && cfg->emit_events) {
+				emit_flow_event(ip->saddr, ip->daddr, 0, 0, ip->protocol, EVENT_TC_DROP);
+			}
+			return TC_ACT_SHOT;
+		}
+
+		__u32 ip_hdr_len = (__u32)ip->ihl * 4;
+		if (ip_hdr_len < sizeof(struct iphdr) || ip_hdr_len > 60) {
+			return TC_ACT_OK;
+		}
+		void *l4 = (void *)ip + ip_hdr_len;
+		if (l4 > data_end) {
+			return TC_ACT_OK;
+		}
+
+		int bypassed = is_ip_active(&bypass_ips, ip->daddr);
+		return handle_tc_l4(skb, cfg, l4, data_end, ip->protocol, bypassed, ip->saddr, ip->daddr, 1);
+	}
+
+	if (ip_ver == 6) {
+		struct ipv6hdr *ip6 = l3;
+		if ((void *)(ip6 + 1) > data_end) {
+			return TC_ACT_OK;
+		}
+		inc_stat(STAT_TC_TOTAL);
+
+		if (is_ipv6_active(&blocked_ips6, &ip6->daddr)) {
+			inc_stat(STAT_TC_DROPPED);
+			return TC_ACT_SHOT;
+		}
+
+		void *l4 = (void *)(ip6 + 1);
+		int bypassed = is_ipv6_active(&bypass_ips6, &ip6->daddr);
+		return handle_tc_l4(skb, cfg, l4, data_end, ip6->nexthdr, bypassed, 0, 0, 0);
 	}
 
 	return TC_ACT_OK;

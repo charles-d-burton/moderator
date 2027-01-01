@@ -21,18 +21,22 @@ import (
 )
 
 const (
-	ipPktInfo         = 8  // Linux IP_PKTINFO
-	ipRecvOrigDstAddr = 20 // Linux IP_RECVORIGDSTADDR / IP_ORIGDSTADDR
+	ipPktInfo           = 8  // Linux SOL_IP IP_PKTINFO
+	ipRecvOrigDstAddr   = 20 // Linux SOL_IP IP_RECVORIGDSTADDR / IP_ORIGDSTADDR
+	ipv6RecvPktInfo     = 49 // Linux SOL_IPV6 IPV6_RECVPKTINFO
+	ipv6PktInfo         = 50 // Linux SOL_IPV6 IPV6_PKTINFO
+	ipv6RecvOrigDstAddr = 74 // Linux SOL_IPV6 IPV6_RECVORIGDSTADDR / IPV6_ORIGDSTADDR
 )
 
-// transparentUDPConn wraps a Linux IP_TRANSPARENT UDP socket so quic-go can
-// transparently intercept QUIC/HTTP/3 packets redirected by eBPF + nftables TPROXY.
-// It extracts each client's original destination IPv4 via IP_RECVORIGDSTADDR
-// and replies with IP_PKTINFO so return datagrams carry the expected source IP.
+// transparentUDPConn wraps a Linux dual-stack IP_TRANSPARENT / IPV6_TRANSPARENT
+// UDP socket so quic-go can transparently intercept IPv4 & IPv6 QUIC/HTTP/3 packets
+// redirected by eBPF + nftables TPROXY. It extracts each client's original destination
+// IP via IP_RECVORIGDSTADDR / IPV6_RECVORIGDSTADDR and replies with IP_PKTINFO /
+// IPV6_PKTINFO so return datagrams carry the expected source IP.
 // Uses a lock-free sync.Map (HashTrieMap) — zero mutexes.
 type transparentUDPConn struct {
 	udp     *net.UDPConn
-	origDst sync.Map // clientAddr.String() -> [4]byte original destination IPv4
+	origDst sync.Map // clientAddr.String() -> net.IP original destination IP (IPv4 or IPv6)
 }
 
 func listenTransparentUDP(ctx context.Context, addr string) (*transparentUDPConn, error) {
@@ -40,18 +44,18 @@ func listenTransparentUDP(ctx context.Context, addr string) (*transparentUDPConn
 		Control: func(network, address string, c syscall.RawConn) error {
 			var sockErr error
 			err := c.Control(func(fd uintptr) {
-				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1); e != nil {
-					sockErr = e
+				v4Err := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipTransparent, 1)
+				v6Err := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6Transparent, 1)
+				if v4Err != nil && v6Err != nil {
+					sockErr = v4Err
 					return
 				}
-				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipRecvOrigDstAddr, 1); e != nil {
-					sockErr = e
-					return
-				}
-				if e := syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipPktInfo, 1); e != nil {
-					sockErr = e
-					return
-				}
+				// Enable IPv4 original-destination & pktinfo (best-effort on IPv6-only sockets)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipRecvOrigDstAddr, 1)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IP, ipPktInfo, 1)
+				// Enable IPv6 original-destination & pktinfo (best-effort on IPv4-only sockets)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6RecvOrigDstAddr, 1)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, ipv6RecvPktInfo, 1)
 			})
 			if err != nil {
 				return err
@@ -59,7 +63,7 @@ func listenTransparentUDP(ctx context.Context, addr string) (*transparentUDPConn
 			return sockErr
 		},
 	}
-	pc, err := lc.ListenPacket(ctx, "udp4", addr)
+	pc, err := lc.ListenPacket(ctx, "udp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -72,12 +76,12 @@ func listenTransparentUDP(ctx context.Context, addr string) (*transparentUDPConn
 }
 
 func (t *transparentUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	oob := make([]byte, 256)
+	oob := make([]byte, 512)
 	n, oobn, _, raddr, err := t.udp.ReadMsgUDP(p, oob)
 	if err != nil {
 		return n, raddr, err
 	}
-	if origIP, ok := parseOrigDstIPv4(oob[:oobn]); ok && raddr != nil {
+	if origIP, ok := parseOrigDstIP(oob[:oobn]); ok && raddr != nil {
 		t.origDst.Store(raddr.String(), origIP)
 	}
 	return n, raddr, nil
@@ -89,10 +93,21 @@ func (t *transparentUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return t.udp.WriteTo(p, addr)
 	}
 	if raw, found := t.origDst.Load(uaddr.String()); found {
-		srcIP := raw.([4]byte)
-		oob := buildIPv4PktInfoOOB(srcIP)
-		n, _, err := t.udp.WriteMsgUDP(p, oob, uaddr)
-		return n, err
+		srcIP := raw.(net.IP)
+		if v4 := srcIP.To4(); v4 != nil {
+			var ip4 [4]byte
+			copy(ip4[:], v4)
+			oob := buildIPv4PktInfoOOB(ip4)
+			n, _, err := t.udp.WriteMsgUDP(p, oob, uaddr)
+			return n, err
+		}
+		if v6 := srcIP.To16(); v6 != nil {
+			var ip6 [16]byte
+			copy(ip6[:], v6)
+			oob := buildIPv6PktInfoOOB(ip6)
+			n, _, err := t.udp.WriteMsgUDP(p, oob, uaddr)
+			return n, err
+		}
 	}
 	return t.udp.WriteToUDP(p, uaddr)
 }
@@ -115,20 +130,26 @@ func (t *transparentUDPConn) SyscallConn() (syscall.RawConn, error) {
 	return t.udp.SyscallConn()
 }
 
-func parseOrigDstIPv4(oob []byte) ([4]byte, bool) {
+func parseOrigDstIP(oob []byte) (net.IP, bool) {
 	msgs, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {
-		return [4]byte{}, false
+		return nil, false
 	}
 	for _, m := range msgs {
 		if m.Header.Level == syscall.SOL_IP && m.Header.Type == ipRecvOrigDstAddr && len(m.Data) >= 8 {
 			// struct sockaddr_in: family(2), port(2), sin_addr(4)
-			var ip [4]byte
-			copy(ip[:], m.Data[4:8])
+			ip := make(net.IP, 4)
+			copy(ip, m.Data[4:8])
+			return ip, true
+		}
+		if m.Header.Level == syscall.SOL_IPV6 && m.Header.Type == ipv6RecvOrigDstAddr && len(m.Data) >= 24 {
+			// struct sockaddr_in6: family(2), port(2), flowinfo(4), sin6_addr(16)
+			ip := make(net.IP, 16)
+			copy(ip, m.Data[8:24])
 			return ip, true
 		}
 	}
-	return [4]byte{}, false
+	return nil, false
 }
 
 func buildIPv4PktInfoOOB(srcIP [4]byte) []byte {
@@ -145,6 +166,22 @@ func buildIPv4PktInfoOOB(srcIP [4]byte) []byte {
 	copy(buf[offset:offset+len(info)], info[:])
 	// Ensure byte order safety for unused int field.
 	binary.NativeEndian.PutUint32(buf[offset:offset+4], 0)
+	return buf
+}
+
+func buildIPv6PktInfoOOB(srcIP [16]byte) []byte {
+	// struct in6_pktinfo { struct in6_addr ipi6_addr (16); unsigned int ipi6_ifindex (4); }
+	var info [20]byte
+	copy(info[0:16], srcIP[:])
+	cmsgLen := syscall.CmsgLen(len(info))
+	buf := make([]byte, syscall.CmsgSpace(len(info)))
+	hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&buf[0]))
+	hdr.Level = syscall.SOL_IPV6
+	hdr.Type = ipv6PktInfo
+	hdr.SetLen(cmsgLen)
+	offset := syscall.CmsgLen(0)
+	copy(buf[offset:offset+len(info)], info[:])
+	binary.NativeEndian.PutUint32(buf[offset+16:offset+20], 0)
 	return buf
 }
 

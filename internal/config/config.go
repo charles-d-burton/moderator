@@ -30,11 +30,12 @@ type Config struct {
 // AgentGatewayConfig configures optional endpoint agent enrollment (Option A:
 // standalone WireGuard/TUN student agents tunneling into this Linux eBPF gateway).
 type AgentGatewayConfig struct {
-	EnrollToken      string `yaml:"enroll_token"`       // MDM enrollment secret (or MODERATOR_ENROLL_TOKEN env)
-	GatewayPublicKey string `yaml:"gateway_public_key"` // WireGuard public key of wg0 on this gateway
-	GatewayEndpoint  string `yaml:"gateway_endpoint"`   // Public host:port of wg0, e.g. gateway.school.edu:51820
-	GatewayTunnelIP  string `yaml:"gateway_tunnel_ip"`  // Default 10.100.0.1 (tunnel DNS & gateway IP)
-	WGInterface      string `yaml:"wg_interface"`       // Default "wg0" (auto-runs `wg set` when available)
+	EnrollToken       string `yaml:"enroll_token"`         // MDM enrollment secret (or MODERATOR_ENROLL_TOKEN env)
+	GatewayPublicKey  string `yaml:"gateway_public_key"`   // WireGuard public key of wg0 on this gateway
+	GatewayEndpoint   string `yaml:"gateway_endpoint"`     // Public host:port of wg0, e.g. gateway.school.edu:51820
+	GatewayTunnelIP   string `yaml:"gateway_tunnel_ip"`    // Default 10.100.0.1 (IPv4 tunnel DNS & gateway IP)
+	GatewayTunnelIPv6 string `yaml:"gateway_tunnel_ipv6"`  // Default fd00:100::1 (IPv6 ULA tunnel DNS & gateway IP)
+	WGInterface       string `yaml:"wg_interface"`         // Default "wg0" (auto-runs `wg set` when available)
 }
 
 type EBPFConfig struct {

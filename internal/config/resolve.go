@@ -108,6 +108,9 @@ func (c *Config) Resolve() ResolveResult {
 	if c.Agents.GatewayTunnelIP == "" {
 		c.Agents.GatewayTunnelIP = "10.100.0.1"
 	}
+	if c.Agents.GatewayTunnelIPv6 == "" {
+		c.Agents.GatewayTunnelIPv6 = "fd00:100::1"
+	}
 	if c.Agents.WGInterface == "" {
 		c.Agents.WGInterface = "wg0"
 	}

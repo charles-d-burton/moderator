@@ -105,8 +105,10 @@ func (m *Manager) Start(ctx context.Context) error {
 		if err := m.routeMgr.Apply(ctx, routes.Spec{
 			InterfaceName: realName,
 			AddressCIDR:   m.cfg.AddressCIDR,
+			AddressCIDR6:  m.cfg.AddressCIDR6,
 			EndpointIP:    endpointIP,
 			DNSServer:     m.cfg.DNSServer,
+			DNSServer6:    m.cfg.DNSServer6,
 			MTU:           mtu,
 		}); err != nil {
 			_ = m.Close()
@@ -117,6 +119,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.logger.Info("virtual TUN WireGuard tunnel active",
 		"interface", realName,
 		"address", m.cfg.AddressCIDR,
+		"address6", m.cfg.AddressCIDR6,
 		"gateway", m.cfg.GatewayEndpoint,
 	)
 	return nil
@@ -162,6 +165,7 @@ func (m *Manager) buildUAPIConfig() (string, net.IP, error) {
 	fmt.Fprintf(&b, "public_key=%s\n", peerHex)
 	fmt.Fprintf(&b, "endpoint=%s\n", net.JoinHostPort(resolved.String(), port))
 	fmt.Fprintf(&b, "allowed_ip=0.0.0.0/0\n")
+	fmt.Fprintf(&b, "allowed_ip=::/0\n")
 	fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", keepalive)
 	return b.String(), resolved, nil
 }

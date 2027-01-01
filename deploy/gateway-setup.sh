@@ -69,8 +69,9 @@ else
 fi
 echo "[0/4] Detected gateway mode: ${NIC_MODE}"
 
-echo "[1/4] Enabling Linux IPv4 forwarding, disabling rp_filter and ICMP redirects on ${LAN_IFACE}..."
+echo "[1/4] Enabling Linux IPv4 + IPv6 forwarding, disabling rp_filter and ICMP redirects on ${LAN_IFACE}..."
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
+sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
 sysctl -w "net.ipv4.conf.${LAN_IFACE}.rp_filter=0" >/dev/null
 sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
 # Critical for single-NIC (LAN_IFACE == WAN_IFACE): prevent Linux from telling
@@ -79,23 +80,31 @@ sysctl -w net.ipv4.conf.all.send_redirects=0 >/dev/null
 sysctl -w net.ipv4.conf.default.send_redirects=0 >/dev/null
 sysctl -w "net.ipv4.conf.${LAN_IFACE}.send_redirects=0" >/dev/null
 
-echo "[2/4] Configuring policy routing for eBPF fwmark=${PROXY_MARK} -> table ${ROUTE_TABLE}..."
-ip rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
-ip rule add fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}"
-ip route replace local 0.0.0.0/0 dev lo table "${ROUTE_TABLE}"
+echo "[2/4] Configuring dual-stack (IPv4 + IPv6) policy routing for eBPF fwmark=${PROXY_MARK} -> table ${ROUTE_TABLE}..."
+ip -4 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
+ip -4 rule add fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}"
+ip -4 route replace local 0.0.0.0/0 dev lo table "${ROUTE_TABLE}"
 
-echo "[3/4] Configuring nftables TPROXY delivery + WAN NAT masquerading..."
+ip -6 rule del fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
+ip -6 rule add fwmark "${PROXY_MARK}" lookup "${ROUTE_TABLE}" 2>/dev/null || true
+ip -6 route replace local ::/0 dev lo table "${ROUTE_TABLE}" 2>/dev/null || true
+
+echo "[3/4] Configuring dual-stack nftables TPROXY delivery + WAN NAT masquerading..."
+nft delete table inet moderator 2>/dev/null || true
 nft -f - <<EOF
 table inet moderator {
     chain prerouting {
         type filter hook prerouting priority mangle; policy accept;
-        # Never intercept traffic destined for the gateway's own local IP(s) (e.g. Teacher Portal on 80/443)
+        # Never intercept traffic destined for the gateway's own local IPv4/IPv6 addresses (e.g. Teacher Portal)
         fib daddr type local accept
-        # Deliver TC eBPF-marked TCP HTTP (80), TCP HTTPS (443), and UDP QUIC/HTTP3 (443)
-        # flows to Moderator's local Go TPROXY listeners.
+        # Deliver TC eBPF-marked IPv4 TCP HTTP (80), TCP HTTPS (443), and UDP QUIC/HTTP3 (443)
         iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 80 tproxy ip to :${HTTP_TPROXY_PORT} accept
         iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 443 tproxy ip to :${HTTPS_TPROXY_PORT} accept
         iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 tproxy ip to :${HTTPS_TPROXY_PORT} accept
+        # Deliver TC eBPF-marked IPv6 TCP HTTP (80), TCP HTTPS (443), and UDP QUIC/HTTP3 (443)
+        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 80 tproxy ip6 to :${HTTP_TPROXY_PORT} accept
+        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} tcp dport 443 tproxy ip6 to :${HTTPS_TPROXY_PORT} accept
+        iifname "${LAN_IFACE}" meta mark ${PROXY_MARK} udp dport 443 tproxy ip6 to :${HTTPS_TPROXY_PORT} accept
     }
 
     chain postrouting {

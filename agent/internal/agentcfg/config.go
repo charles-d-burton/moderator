@@ -31,16 +31,18 @@ type Config struct {
 }
 
 type TunnelConfig struct {
-	InterfaceName    string `yaml:"interface_name"`     // Linux: mod0, macOS: utun, Windows: Moderator
-	PrivateKeyBase64 string `yaml:"private_key_base64"` // Auto-generated & saved if empty
-	PublicKeyBase64  string `yaml:"public_key_base64"`  // Derived from private key
-	AddressCIDR      string `yaml:"address_cidr"`       // Assigned fixed student tunnel IP, e.g. 10.100.0.42/32
-	DNSServer        string `yaml:"dns_server"`         // Gateway DNS IP inside tunnel, e.g. 10.100.0.1
-	MTU              int    `yaml:"mtu"`                // Default 1420
-	GatewayPublicKey string `yaml:"gateway_public_key"` // Base64 WireGuard public key of Moderator Linux gateway
-	GatewayEndpoint  string `yaml:"gateway_endpoint"`   // host:port (e.g. gateway.school.edu:51820)
-	KeepaliveSecs    int    `yaml:"keepalive_secs"`     // Default 25s (keeps NAT traversal alive at home)
-	ManageRoutes     bool   `yaml:"manage_routes"`      // Automatically configure split-default routes + gateway bypass
+	InterfaceName    string `yaml:"interface_name"`           // Linux: mod0, macOS: utun, Windows: Moderator
+	PrivateKeyBase64 string `yaml:"private_key_base64"`       // Auto-generated & saved if empty
+	PublicKeyBase64  string `yaml:"public_key_base64"`        // Derived from private key
+	AddressCIDR      string `yaml:"address_cidr"`             // Assigned fixed IPv4 student tunnel IP, e.g. 10.100.0.42/32
+	AddressCIDR6     string `yaml:"address_cidr6,omitempty"`  // Assigned fixed IPv6 ULA student tunnel IP, e.g. fd00:100::0:42/128
+	DNSServer        string `yaml:"dns_server"`               // Gateway IPv4 DNS inside tunnel, e.g. 10.100.0.1
+	DNSServer6       string `yaml:"dns_server6,omitempty"`    // Gateway IPv6 DNS inside tunnel, e.g. fd00:100::1
+	MTU              int    `yaml:"mtu"`                      // Default 1420
+	GatewayPublicKey string `yaml:"gateway_public_key"`       // Base64 WireGuard public key of Moderator Linux gateway
+	GatewayEndpoint  string `yaml:"gateway_endpoint"`         // host:port (e.g. gateway.school.edu:51820 or [2001:db8::1]:51820)
+	KeepaliveSecs    int    `yaml:"keepalive_secs"`           // Default 25s (keeps NAT traversal alive at home)
+	ManageRoutes     bool   `yaml:"manage_routes"`            // Automatically configure dual-stack split-default routes + gateway bypass
 }
 
 func Default() *Config {

@@ -93,9 +93,11 @@ type Stats struct {
 // bpfMapRefs is published atomically via atomic.Pointer so hot-path IP map
 // updates and per-CPU stat reads happen lock-free with zero channel hops.
 type bpfMapRefs struct {
-	blockedMap *ebpf.Map
-	bypassMap  *ebpf.Map
-	statsMap   *ebpf.Map
+	blockedMap  *ebpf.Map
+	blockedMap6 *ebpf.Map
+	bypassMap   *ebpf.Map
+	bypassMap6  *ebpf.Map
+	statsMap    *ebpf.Map
 }
 
 type lifecycleState struct {
@@ -306,20 +308,29 @@ func (c *Controller) startKernel(ctx context.Context, st *lifecycleState) error 
 	}
 
 	bypassMap := coll.Maps["bypass_ips"]
-	// Auto-exclude all local host IPv4 addresses from TC TPROXY redirection & QUIC drops
-	// so single-NIC (LAN == WAN) gateways never intercept traffic destined for the host itself.
-	if bypassMap != nil {
-		for _, ip := range localHostIPv4s() {
-			if err := putIPMap(bypassMap, ip, 0); err == nil {
-				c.logger.Info("added local gateway IP to eBPF bypass_ips", "ip", ip.String())
+	bypassMap6 := coll.Maps["bypass_ips6"]
+	// Auto-exclude all local host IPv4 & IPv6 addresses from TC TPROXY redirection & QUIC drops
+	// so single-NIC (LAN == WAN) and dual-stack gateways never intercept traffic destined for the host itself.
+	for _, ip := range localHostIPs() {
+		if ip.To4() != nil {
+			if bypassMap != nil {
+				if err := putIPMap(bypassMap, ip, 0); err == nil {
+					c.logger.Info("added local gateway IP to eBPF bypass_ips", "ip", ip.String())
+				}
+			}
+		} else if ip.To16() != nil && bypassMap6 != nil {
+			if err := putIPv6Map(bypassMap6, ip, 0); err == nil {
+				c.logger.Info("added local gateway IPv6 to eBPF bypass_ips6", "ip", ip.String())
 			}
 		}
 	}
 
 	c.maps.Store(&bpfMapRefs{
-		blockedMap: coll.Maps["blocked_ips"],
-		bypassMap:  bypassMap,
-		statsMap:   coll.Maps["stats_map"],
+		blockedMap:  coll.Maps["blocked_ips"],
+		blockedMap6: coll.Maps["blocked_ips6"],
+		bypassMap:   bypassMap,
+		bypassMap6:  bypassMap6,
+		statsMap:    coll.Maps["stats_map"],
 	})
 	c.flags.Or(flagActive)
 
@@ -402,50 +413,86 @@ func actionName(code uint8) string {
 	}
 }
 
-// AddBlockedIP inserts an IPv4 address into the kernel blocked_ips map lock-free.
+// AddBlockedIP inserts an IPv4 or IPv6 address into the kernel blocked map lock-free.
 func (c *Controller) AddBlockedIP(ip net.IP, ttl time.Duration) error {
-	if c.flags.Load()&flagActive == 0 {
+	if c.flags.Load()&flagActive == 0 || ip == nil {
 		return nil
 	}
 	refs := c.maps.Load()
-	if refs == nil || refs.blockedMap == nil {
+	if refs == nil {
 		return nil
 	}
-	return putIPMap(refs.blockedMap, ip, ttl)
+	if ip.To4() != nil {
+		if refs.blockedMap == nil {
+			return nil
+		}
+		return putIPMap(refs.blockedMap, ip, ttl)
+	}
+	if refs.blockedMap6 == nil {
+		return nil
+	}
+	return putIPv6Map(refs.blockedMap6, ip, ttl)
 }
 
 func (c *Controller) RemoveBlockedIP(ip net.IP) error {
-	if c.flags.Load()&flagActive == 0 {
+	if c.flags.Load()&flagActive == 0 || ip == nil {
 		return nil
 	}
 	refs := c.maps.Load()
-	if refs == nil || refs.blockedMap == nil {
+	if refs == nil {
 		return nil
 	}
-	return delIPMap(refs.blockedMap, ip)
+	if ip.To4() != nil {
+		if refs.blockedMap == nil {
+			return nil
+		}
+		return delIPMap(refs.blockedMap, ip)
+	}
+	if refs.blockedMap6 == nil {
+		return nil
+	}
+	return delIPv6Map(refs.blockedMap6, ip)
 }
 
-// AddBypassIP inserts an IPv4 address into the kernel bypass_ips map lock-free.
+// AddBypassIP inserts an IPv4 or IPv6 address into the kernel bypass map lock-free.
 func (c *Controller) AddBypassIP(ip net.IP, ttl time.Duration) error {
-	if c.flags.Load()&flagActive == 0 {
+	if c.flags.Load()&flagActive == 0 || ip == nil {
 		return nil
 	}
 	refs := c.maps.Load()
-	if refs == nil || refs.bypassMap == nil {
+	if refs == nil {
 		return nil
 	}
-	return putIPMap(refs.bypassMap, ip, ttl)
+	if ip.To4() != nil {
+		if refs.bypassMap == nil {
+			return nil
+		}
+		return putIPMap(refs.bypassMap, ip, ttl)
+	}
+	if refs.bypassMap6 == nil {
+		return nil
+	}
+	return putIPv6Map(refs.bypassMap6, ip, ttl)
 }
 
 func (c *Controller) RemoveBypassIP(ip net.IP) error {
-	if c.flags.Load()&flagActive == 0 {
+	if c.flags.Load()&flagActive == 0 || ip == nil {
 		return nil
 	}
 	refs := c.maps.Load()
-	if refs == nil || refs.bypassMap == nil {
+	if refs == nil {
 		return nil
 	}
-	return delIPMap(refs.bypassMap, ip)
+	if ip.To4() != nil {
+		if refs.bypassMap == nil {
+			return nil
+		}
+		return delIPMap(refs.bypassMap, ip)
+	}
+	if refs.bypassMap6 == nil {
+		return nil
+	}
+	return delIPv6Map(refs.bypassMap6, ip)
 }
 
 // Stats reads eBPF state and per-CPU packet counters lock-free.
@@ -639,6 +686,60 @@ func defaultRouteInterface() string {
 		}
 	}
 	return ""
+}
+
+func putIPv6Map(m *ebpf.Map, ip net.IP, ttl time.Duration) error {
+	key, ok := ipv6ToKey(ip)
+	if !ok {
+		return nil
+	}
+	expiry := expiryKtime(ttl)
+	return m.Put(&key, &expiry)
+}
+
+func delIPv6Map(m *ebpf.Map, ip net.IP) error {
+	key, ok := ipv6ToKey(ip)
+	if !ok {
+		return nil
+	}
+	err := m.Delete(&key)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil
+	}
+	return err
+}
+
+func ipv6ToKey(ip net.IP) ([16]byte, bool) {
+	var key [16]byte
+	if ip == nil || ip.To4() != nil {
+		return key, false
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return key, false
+	}
+	copy(key[:], v6)
+	return key, true
+}
+
+func localHostIPs() []net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var out []net.IP
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() {
+			continue
+		}
+		if v4 := ipNet.IP.To4(); v4 != nil {
+			out = append(out, v4)
+		} else if v6 := ipNet.IP.To16(); v6 != nil {
+			out = append(out, v6)
+		}
+	}
+	return out
 }
 
 func localHostIPv4s() []net.IP {

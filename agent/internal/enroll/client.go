@@ -22,10 +22,12 @@ type EnrollRequest struct {
 }
 
 type EnrollResponse struct {
-	TunnelIP         string `json:"tunnel_ip"`          // e.g. "10.100.0.42/32"
-	DNSServer        string `json:"dns_server"`         // e.g. "10.100.0.1"
-	GatewayPublicKey string `json:"gateway_public_key"` // Base64 WireGuard public key
-	GatewayEndpoint  string `json:"gateway_endpoint"`   // e.g. "gateway.school.edu:51820"
+	TunnelIP         string `json:"tunnel_ip"`             // e.g. "10.100.0.42/32"
+	TunnelIP6        string `json:"tunnel_ip6,omitempty"`  // e.g. "fd00:100::0:42/128"
+	DNSServer        string `json:"dns_server"`            // e.g. "10.100.0.1"
+	DNSServer6       string `json:"dns_server6,omitempty"` // e.g. "fd00:100::1"
+	GatewayPublicKey string `json:"gateway_public_key"`    // Base64 WireGuard public key
+	GatewayEndpoint  string `json:"gateway_endpoint"`      // e.g. "gateway.school.edu:51820"
 	PortalURL        string `json:"portal_url"`
 	CACertPEM        string `json:"ca_cert_pem"`
 }

@@ -180,7 +180,9 @@ func autoEnrollLoop(
 				cfg.PortalURL = res.PortalURL
 			}
 			cfg.Tunnel.AddressCIDR = res.TunnelIP
+			cfg.Tunnel.AddressCIDR6 = res.TunnelIP6
 			cfg.Tunnel.DNSServer = res.DNSServer
+			cfg.Tunnel.DNSServer6 = res.DNSServer6
 			cfg.Tunnel.GatewayPublicKey = res.GatewayPublicKey
 			cfg.Tunnel.GatewayEndpoint = res.GatewayEndpoint
 			// Clear the one-time enrollment token after persisting assigned tunnel config.

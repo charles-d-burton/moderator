@@ -18,7 +18,7 @@ func TestEmbeddedBPFELFSpec(t *testing.T) {
 			t.Errorf("missing expected eBPF program %q in compiled ELF", progName)
 		}
 	}
-	for _, mapName := range []string{"blocked_ips", "bypass_ips", "config_map", "stats_map", "events"} {
+	for _, mapName := range []string{"blocked_ips", "blocked_ips6", "bypass_ips", "bypass_ips6", "config_map", "stats_map", "events"} {
 		if _, ok := spec.Maps[mapName]; !ok {
 			t.Errorf("missing expected eBPF map %q in compiled ELF", mapName)
 		}

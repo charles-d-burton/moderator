@@ -269,8 +269,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	targetAddr := r.Host
-	if !strings.Contains(targetAddr, ":") {
-		targetAddr += ":443"
+	if _, _, splitErr := net.SplitHostPort(targetAddr); splitErr != nil {
+		targetAddr = net.JoinHostPort(strings.Trim(targetAddr, "[]"), "443")
 	}
 	host, _, err := net.SplitHostPort(targetAddr)
 	if err != nil {
@@ -565,12 +565,12 @@ func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, h
 
 func (s *Server) forwardWebSocket(w http.ResponseWriter, r *http.Request, scheme, hostHeader string) {
 	targetAddr := hostHeader
-	if !strings.Contains(targetAddr, ":") {
+	if _, _, splitErr := net.SplitHostPort(targetAddr); splitErr != nil {
+		port := "80"
 		if scheme == "https" {
-			targetAddr += ":443"
-		} else {
-			targetAddr += ":80"
+			port = "443"
 		}
+		targetAddr = net.JoinHostPort(strings.Trim(targetAddr, "[]"), port)
 	}
 	var upstream net.Conn
 	var err error
